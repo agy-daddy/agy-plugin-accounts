@@ -1,0 +1,108 @@
+{
+  "schemaVersion": 1,
+  "id": "community.accounts",
+  "publisher": "community",
+  "version": "0.1.0",
+  "license": "MIT",
+  "trustLevel": "T2",
+  "defaultEnabled": false,
+  "displayName": {
+    "zh-CN": "多账号冷切换 (Keychain Vault)",
+    "en": "Multi-Account Cold Switcher (Keychain Vault)"
+  },
+  "description": {
+    "zh-CN": "Zero-Patch T2 社区插件：使用系统原生钥匙串安全保存多账号快照，通过脱离式冷切工作进程防串号、防吊销切换账号",
+    "en": "Zero-patch T2 community plugin for safe cold multi-account switching via native OS keychain vault"
+  },
+  "repository": "https://github.com/agy-daddy/agy-plugin-accounts.git",
+  "homepage": "https://github.com/agy-daddy/agy-plugin-accounts#readme",
+  "engines": {
+    "agyDaddy": "^1.0.0",
+    "antigravity": ">=2.32.0"
+  },
+  "main": "./src/node.js",
+  "renderer": "./src/renderer.js",
+  "world": "isolated",
+  "dataVersion": 1,
+  "activationEvents": [
+    "onStartup",
+    "onCommand:accounts.openPanel"
+  ],
+  "requires": {
+    "anchors": [
+      "topbar.rightCluster"
+    ]
+  },
+  "provides": {
+    "services": {
+      "accounts": {
+        "version": "1.0.0",
+        "realm": "node"
+      }
+    },
+    "states": [
+      "state:accounts.vault@1"
+    ],
+    "surfaces": []
+  },
+  "permissions": [
+    "dom:read",
+    "dom:write",
+    "rpc:read",
+    "fs:plugin-data",
+    "fs:user-files",
+    "process:spawn"
+  ],
+  "fsPaths": [
+    "~/Library/Application Support/Antigravity",
+    "~/.gemini"
+  ],
+  "contributes": {
+    "topbar.units": [
+      {
+        "id": "accounts-badge",
+        "order": 85
+      }
+    ],
+    "topbar.popovers": [
+      {
+        "id": "accounts-popover",
+        "anchorId": "accounts-badge"
+      }
+    ],
+    "commands": [
+      {
+        "id": "accounts.openPanel",
+        "title": {
+          "zh-CN": "打开多账号冷切换面板",
+          "en": "Open Multi-Account Switcher"
+        }
+      },
+      {
+        "id": "accounts.saveCurrent",
+        "title": {
+          "zh-CN": "保存当前账号快照到系统钥匙串",
+          "en": "Save Current Account Snapshot to Keychain"
+        }
+      },
+      {
+        "id": "accounts.refresh",
+        "title": {
+          "zh-CN": "刷新账号状态与 Vault 列表",
+          "en": "Refresh Account Status & Vault"
+        }
+      },
+      {
+        "id": "accounts.addNew",
+        "title": {
+          "zh-CN": "添加新账号（备份当前并冷切登录）",
+          "en": "Add New Account (Backup & Cold Switch)"
+        }
+      }
+    ],
+    "settings": {
+      "schema": "./settings.schema.json"
+    },
+    "locales": "./locales"
+  }
+}

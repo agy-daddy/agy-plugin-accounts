@@ -1,0 +1,13 @@
+{
+  "plugin.name": "多账号冷切换 (Keychain Vault)",
+  "badge.unauthenticated": "未登录",
+  "badge.accounts": "多账号",
+  "ssh.unsupported": "Zero-Patch 模式下暂不支持复用内置 SSH 通道原地换号。",
+  "action.saveCurrent": "保存当前账号",
+  "action.addNew": "添加新账号",
+  "action.switch": "切换",
+  "action.confirmSwitch": "确认冷切换",
+  "action.delete": "删除",
+  "action.confirmDelete": "确认删除",
+  "action.cancel": "取消"
+}
