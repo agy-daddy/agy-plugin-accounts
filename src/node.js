@@ -12,7 +12,44 @@ const DEFAULT_SETTINGS = Object.freeze({
   coldStopTimeoutSec: 15
 });
 
+const RPC_TIMEOUT_MS = 8000;
+const GET_USER_STATUS_BODY = Object.freeze({
+  metadata: {
+    ideName: 'antigravity',
+    extensionName: 'antigravity'
+  }
+});
+
 let disposers = [];
+
+function sanitizeRpcErrorMessage(err) {
+  const raw = String(err?.message || err || 'RPC request failed');
+  return raw
+    .replace(/(?:Bearer\s+)?eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+/g, '[REDACTED_JWT]')
+    .replace(/(?:token|secret|password|authorization)\s*[:=]\s*\S+/gi, '[REDACTED]')
+    .slice(0, 160);
+}
+
+function classifyRpcDiagnostic(err) {
+  const code = String(err?.code || '').toUpperCase();
+  const msg = String(err?.message || '');
+  if (code.includes('TIMEOUT') || /timed?\s*out/i.test(msg)) {
+    return {
+      diagnosticCode: 'RPC_TIMEOUT',
+      diagnosticMessage: `LanguageServer GetUserStatus 超时 (${sanitizeRpcErrorMessage(err)})`
+    };
+  }
+  if (code === 'ECONNREFUSED' || /ECONNREFUSED|unavailable|not ready|discover/i.test(msg)) {
+    return {
+      diagnosticCode: 'RPC_UNAVAILABLE',
+      diagnosticMessage: `LanguageServer 暂未就绪 (${sanitizeRpcErrorMessage(err)})`
+    };
+  }
+  return {
+    diagnosticCode: 'RPC_FAILED',
+    diagnosticMessage: `GetUserStatus 调用失败: ${sanitizeRpcErrorMessage(err)}`
+  };
+}
 
 function parseUserStatus(raw) {
   if (!raw || typeof raw !== 'object') {
@@ -27,6 +64,8 @@ function parseUserStatus(raw) {
     null;
   const tier =
     user.planStatus?.planInfo?.teamsTier ||
+    user.userTier?.name ||
+    user.userTier?.id ||
     user.tier ||
     user.plan ||
     null;
@@ -43,15 +82,38 @@ async function activate(host) {
   }
 
   async function getSessionInfo() {
-    try {
-      if (host.rpc?.call) {
-        const res = await host.rpc.call('GetUserStatus', {});
-        return parseUserStatus(res);
-      }
-    } catch {
-      // Unauthenticated or RPC unavailable
+    if (!host.rpc?.call) {
+      return {
+        email: null,
+        tier: null,
+        isRemoteSsh: false,
+        rpcOk: false,
+        diagnosticCode: 'RPC_UNAVAILABLE',
+        diagnosticMessage: '宿主 RPC 能力不可用'
+      };
     }
-    return { email: null, tier: null, isRemoteSsh: false };
+    try {
+      const res = await host.rpc.call('GetUserStatus', GET_USER_STATUS_BODY, {
+        timeoutMs: RPC_TIMEOUT_MS,
+        retryOnTimeout: false
+      });
+      const parsed = parseUserStatus(res);
+      return {
+        ...parsed,
+        rpcOk: true,
+        diagnosticCode: parsed.email ? null : 'SESSION_UNAUTHENTICATED',
+        diagnosticMessage: null
+      };
+    } catch (err) {
+      const diag = classifyRpcDiagnostic(err);
+      return {
+        email: null,
+        tier: null,
+        isRemoteSsh: false,
+        rpcOk: false,
+        ...diag
+      };
+    }
   }
 
   const switcher = createAccountSwitcher({
@@ -121,9 +183,24 @@ async function activate(host) {
     return serviceMethods.addNewAccount(opts || {});
   });
 
+  const routeSpecs = [
+    ['/state', async () => await serviceMethods.getState()],
+    ['/save-current', async (body) => await serviceMethods.saveCurrent(body || {})],
+    ['/update-label', async (body) => await serviceMethods.updateLabel(body || {})],
+    ['/delete-account', async (body) => await serviceMethods.deleteAccount(body || {})],
+    ['/switch-account', async (body) => await serviceMethods.switchAccount(body || {})],
+    ['/add-new-account', async (body) => await serviceMethods.addNewAccount(body || {})]
+  ];
+  const stopRoutes = [];
+  if (host.bridge?.registerRoute) {
+    for (const [subPath, handler] of routeSpecs) {
+      stopRoutes.push(await host.bridge.registerRoute(subPath, handler));
+    }
+  }
+
   await publishState();
 
-  disposers.push(stopSettings, stopSvc, stopOpen, stopSave, stopRefresh, stopAddNew);
+  disposers.push(stopSettings, stopSvc, stopOpen, stopSave, stopRefresh, stopAddNew, ...stopRoutes);
 }
 
 async function deactivate() {
@@ -136,5 +213,7 @@ async function deactivate() {
 module.exports = {
   activate,
   deactivate,
-  parseUserStatus
+  parseUserStatus,
+  sanitizeRpcErrorMessage,
+  classifyRpcDiagnostic
 };

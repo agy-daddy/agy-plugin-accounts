@@ -15,24 +15,53 @@ function createEl(doc, tag, className, text) {
   return el;
 }
 
+const ACCOUNT_ROUTE_MAP = Object.freeze({
+  getState: '/state',
+  saveCurrent: '/save-current',
+  updateLabel: '/update-label',
+  deleteAccount: '/delete-account',
+  switchAccount: '/switch-account',
+  addNewAccount: '/add-new-account'
+});
+
+function normalizeStatePayload(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (raw.value && typeof raw.value === 'object') return raw.value;
+  if (Array.isArray(raw.accounts)) return raw;
+  return null;
+}
+
 async function mount(ctx) {
   let settings = {
     ...DEFAULT_SETTINGS,
     ...(ctx.settings?.get?.() || {})
   };
 
-  let vaultState = ctx.state?.get?.('state:accounts.vault@1')?.value || {
+  let vaultState = {
     supported: true,
     platform: 'darwin',
     isRemoteSsh: false,
     activeSession: { authenticated: false, email: null, tier: null },
+    sessionDiagnostic: null,
     accounts: [],
     activeAccountId: null,
     activeCliCount: 0,
     lastSwitchResult: null
   };
 
+  try {
+    const initialRaw = await Promise.resolve(ctx.state?.get?.('state:accounts.vault@1'));
+    const hydrated = normalizeStatePayload(initialRaw);
+    if (hydrated) {
+      vaultState = hydrated;
+    }
+  } catch {
+    // Fallback to default state and live Bridge fetch below
+  }
+
   let feedback = null; // { kind: 'ok'|'warn'|'error', text: string }
+  let pendingAction = null; // string | null
+  let disposed = false;
   let confirmingSwitchId = null;
   let confirmingDeleteId = null;
   let confirmingAddNew = false;
@@ -48,10 +77,26 @@ async function mount(ctx) {
   });
 
   async function callAccounts(method, payload, { silent = false } = {}) {
+    const route = ACCOUNT_ROUTE_MAP[method];
+    if (!route || typeof ctx.bridge?.post !== 'function') {
+      const msg = !route ? `未知账号操作: ${method}` : '宿主 Bridge 通道不可用';
+      if (!silent) {
+        feedback = { kind: 'error', text: msg };
+        renderBody();
+      }
+      return { ok: false, code: 'BRIDGE_UNAVAILABLE', error: msg };
+    }
+
+    pendingAction = method;
+    renderBody();
     try {
-      const res = await ctx.services.call('accounts', method, payload ? [payload] : []);
-      if (method === 'getState' && res && typeof res === 'object' && Array.isArray(res.accounts)) {
+      const res = await ctx.bridge.post(route, payload || {});
+      if (disposed) return res;
+      if (method === 'getState' && res && typeof res === 'object' && Array.isArray(res.accounts) && res.ok !== false) {
         vaultState = res;
+        if (feedback?.kind === 'error') {
+          feedback = null;
+        }
         syncUnit();
       } else if (res && res.ok === false) {
         if (!silent) feedback = { kind: 'error', text: res.error || res.code || '操作失败' };
@@ -64,14 +109,17 @@ async function mount(ctx) {
       } else if ((method === 'switchAccount' || method === 'addNewAccount') && res?.ok) {
         feedback = { kind: 'ok', text: '冷切换工作进程已启动，正在安全重启客户端…' };
       }
-      renderBody();
       return res;
     } catch (err) {
+      if (disposed) return { ok: false, error: 'Plugin disposed' };
+      const msg = err?.message || String(err);
       if (!silent) {
-        feedback = { kind: 'error', text: err?.message || String(err) };
-        renderBody();
+        feedback = { kind: 'error', text: msg };
       }
-      return { ok: false, error: err?.message || String(err) };
+      return { ok: false, error: msg };
+    } finally {
+      pendingAction = null;
+      if (!disposed) renderBody();
     }
   }
 
@@ -96,9 +144,12 @@ async function mount(ctx) {
     const root = createEl(doc, 'div', 'agy-acc-root');
     const accounts = Array.isArray(vaultState?.accounts) ? vaultState.accounts : [];
     const activeEmail = vaultState?.activeSession?.email || null;
+    const activeTier = vaultState?.activeSession?.tier || null;
+    const sessionDiag = vaultState?.sessionDiagnostic || null;
     const isSsh = Boolean(vaultState?.isRemoteSsh);
     const isSupported = vaultState?.supported !== false;
-    const actionsDisabled = isSsh || !isSupported;
+    const isBusy = Boolean(pendingAction);
+    const actionsDisabled = isSsh || !isSupported || isBusy;
 
     // 1. Remote SSH notice
     if (isSsh) {
@@ -133,6 +184,13 @@ async function mount(ctx) {
             ? 'agy-acc-banner agy-acc-banner--warn'
             : 'agy-acc-banner agy-acc-banner--ok';
       root.appendChild(createEl(doc, 'div', cls, feedback.text));
+    }
+
+    // 3b. Session diagnostic banner when unauthenticated
+    if (!activeEmail && sessionDiag?.message && !isSsh && isSupported) {
+      const isRpcErr = String(sessionDiag.code || '').startsWith('RPC_');
+      const diagCls = isRpcErr ? 'agy-acc-banner agy-acc-banner--error' : 'agy-acc-banner agy-acc-banner--warn';
+      root.appendChild(createEl(doc, 'div', diagCls, `[${sessionDiag.code || 'DIAG'}] ${sessionDiag.message}`));
     }
 
     // 4. Last cold-switch result banner
@@ -174,19 +232,26 @@ async function mount(ctx) {
     const currentCard = createEl(doc, 'div', 'agy-acc-card');
     const headerRow = createEl(doc, 'div', 'agy-acc-row-between');
     const infoCol = createEl(doc, 'div');
-    infoCol.appendChild(createEl(doc, 'div', 'agy-acc-title', activeEmail || '当前未登录'));
-    infoCol.appendChild(
-      createEl(
-        doc,
-        'div',
-        'agy-acc-muted',
-        `系统钥匙串 Vault · 已存 ${accounts.length} 个账号`
-      )
-    );
+    const sessionTitle = activeEmail
+      ? activeEmail
+      : String(sessionDiag?.code || '').startsWith('RPC_')
+        ? `登录态检测失败 (${sessionDiag.code})`
+        : '当前未登录';
+    infoCol.appendChild(createEl(doc, 'div', 'agy-acc-title', sessionTitle));
+    const subtitle = activeEmail && activeTier
+      ? `${activeTier} · 系统钥匙串 Vault · 已存 ${accounts.length} 个账号`
+      : `系统钥匙串 Vault · 已存 ${accounts.length} 个账号`;
+    infoCol.appendChild(createEl(doc, 'div', 'agy-acc-muted', subtitle));
     headerRow.appendChild(infoCol);
 
-    const refreshBtn = createEl(doc, 'button', 'agy-acc-btn', '刷新');
+    const refreshBtn = createEl(
+      doc,
+      'button',
+      'agy-acc-btn',
+      pendingAction === 'getState' ? '刷新中…' : '刷新'
+    );
     refreshBtn.type = 'button';
+    refreshBtn.disabled = isBusy;
     refreshBtn.addEventListener('click', () => {
       void callAccounts('getState');
     });
@@ -194,7 +259,12 @@ async function mount(ctx) {
     currentCard.appendChild(headerRow);
 
     const topActions = createEl(doc, 'div', 'agy-acc-actions');
-    const saveBtn = createEl(doc, 'button', 'agy-acc-btn agy-acc-btn--primary', '保存当前账号');
+    const saveBtn = createEl(
+      doc,
+      'button',
+      'agy-acc-btn agy-acc-btn--primary',
+      pendingAction === 'saveCurrent' ? '保存中…' : '保存当前账号'
+    );
     saveBtn.type = 'button';
     saveBtn.disabled = actionsDisabled || !activeEmail;
     saveBtn.addEventListener('click', () => {
@@ -396,6 +466,9 @@ async function mount(ctx) {
     render(bodyNode) {
       popBodyEl = bodyNode;
       renderBody();
+      if (typeof ctx.bridge?.post === 'function' && !pendingAction) {
+        void callAccounts('getState');
+      }
     }
   });
 
@@ -429,8 +502,8 @@ async function mount(ctx) {
   }
 
   syncUnit();
-  if (ctx.services?.call) {
-    void callAccounts('getState', null, { silent: true });
+  if (typeof ctx.bridge?.post === 'function') {
+    void callAccounts('getState', null, { silent: false });
   }
 
   const stopState = ctx.state?.subscribe?.('state:accounts.vault@1', (nextState) => {
@@ -447,6 +520,7 @@ async function mount(ctx) {
   });
 
   disposers.push(
+    () => { disposed = true; },
     stopState,
     stopSettings,
     stopStyles,
