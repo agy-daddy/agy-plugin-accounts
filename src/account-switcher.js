@@ -1,0 +1,440 @@
+'use strict';
+
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const cp = require('node:child_process');
+const crypto = require('node:crypto');
+const { createKeychainAdapter } = require('./keychain');
+
+const VAULT_META_FILE = 'vault-meta.json';
+const LAST_SWITCH_FILE = 'last-switch.json';
+
+function defaultListProcesses() {
+  const res = cp.spawnSync('ps', ['-axo', 'pid=,comm=,args='], {
+    encoding: 'utf8',
+    timeout: 5000
+  });
+  if (res.status !== 0 || !res.stdout) return [];
+  const items = [];
+  for (const rawLine of res.stdout.split('\n')) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const match = line.match(/^(\d+)\s+(\S+)\s*(.*)$/);
+    if (!match) continue;
+    items.push({
+      pid: Number(match[1]),
+      comm: match[2],
+      args: match[3] || ''
+    });
+  }
+  return items;
+}
+
+function isAgyCliProcess(proc) {
+  if (!proc) return false;
+  const comm = String(proc.comm || '');
+  const args = String(proc.args || '');
+  const combined = `${comm} ${args}`;
+  if (/agy-daddy-host|plugin-worker|Antigravity\.app|cold-switch-helper/i.test(combined)) {
+    return false;
+  }
+  return /(?:^|\/)agy(?:\s|$)/i.test(comm) || /\bagy\s+(?:chat|run|exec|login|auth|status)\b/i.test(args);
+}
+
+function normalizeEmail(email) {
+  if (typeof email !== 'string') return null;
+  const clean = email.trim().toLowerCase();
+  return clean && clean.includes('@') ? clean : null;
+}
+
+function makeSlotId(email) {
+  const hash = crypto.createHash('sha256').update(String(email)).digest('hex').slice(0, 12);
+  const safePrefix = String(email).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 24);
+  return `slot_${safePrefix}_${hash}`;
+}
+
+function defaultSpawnHelper(jobFilePath) {
+  const helperPath = path.join(__dirname, 'cold-switch-helper.js');
+  const child = cp.spawn(process.execPath, [helperPath, '--job-file', jobFilePath], {
+    detached: true,
+    stdio: 'ignore'
+  });
+  child.unref();
+  return { spawned: true, pid: child.pid || null };
+}
+
+function createAccountSwitcher(options = {}) {
+  const storage = options.storage;
+  const keychain = options.keychain || createKeychainAdapter();
+  const listProcesses = options.listProcesses || defaultListProcesses;
+  const spawnHelper = options.spawnHelper || defaultSpawnHelper;
+  const getSettings = options.getSettings || (() => ({}));
+  const getSessionInfo = options.getSessionInfo || (async () => ({ email: null, isRemoteSsh: false }));
+  const fsMod = options.fs || fs;
+  const homeDir = options.homeDir || os.homedir();
+
+  function readMeta() {
+    const res = storage.readJson(VAULT_META_FILE, {
+      accounts: [],
+      activeAccountId: null
+    });
+    const data = res?.data && typeof res.data === 'object' ? res.data : {};
+    return {
+      accounts: Array.isArray(data.accounts) ? data.accounts : [],
+      activeAccountId: typeof data.activeAccountId === 'string' ? data.activeAccountId : null
+    };
+  }
+
+  function writeMeta(meta) {
+    // Defense in depth: strip any accidental secret-looking keys before persisting
+    const sanitizedAccounts = (meta.accounts || []).map((acc) => ({
+      id: acc.id,
+      slotId: acc.slotId,
+      email: acc.email,
+      label: acc.label || acc.email,
+      tier: acc.tier || 'standard',
+      savedAt: acc.savedAt,
+      lastSwitchedAt: acc.lastSwitchedAt || null
+    }));
+    return storage.writeJson(VAULT_META_FILE, {
+      accounts: sanitizedAccounts,
+      activeAccountId: meta.activeAccountId || null
+    });
+  }
+
+  function readLastSwitch() {
+    const res = storage.readJson(LAST_SWITCH_FILE, null);
+    return res?.exists && res?.data ? res.data : null;
+  }
+
+  function getActiveCliProcesses() {
+    try {
+      return listProcesses().filter(isAgyCliProcess);
+    } catch {
+      return [];
+    }
+  }
+
+  function isRemoteSshSession(session) {
+    if (session?.isRemoteSsh) return true;
+    return Boolean(process.env.SSH_CONNECTION || process.env.SSH_TTY);
+  }
+
+  async function getState() {
+    const meta = readMeta();
+    const session = await getSessionInfo();
+    const officialProbe = await keychain.probeOfficialSlot();
+    const activeEmail = normalizeEmail(session?.email);
+
+    const enrichedAccounts = [];
+    for (const acc of meta.accounts) {
+      const vaultProbe = await keychain.probeVaultSlot(acc.slotId);
+      enrichedAccounts.push({
+        ...acc,
+        vaultExists: Boolean(vaultProbe?.exists),
+        isActive: Boolean(activeEmail && acc.email === activeEmail)
+      });
+    }
+
+    return {
+      supported: Boolean(keychain.supported),
+      platform: keychain.platform,
+      isRemoteSsh: isRemoteSshSession(session),
+      officialSlotExists: Boolean(officialProbe?.exists),
+      activeSession: {
+        authenticated: Boolean(activeEmail),
+        email: activeEmail,
+        tier: session?.tier || null
+      },
+      accounts: enrichedAccounts,
+      activeAccountId: meta.activeAccountId,
+      activeCliCount: getActiveCliProcesses().length,
+      lastSwitchResult: readLastSwitch()
+    };
+  }
+
+  async function saveCurrentAccount({ label = null } = {}) {
+    if (!keychain.supported) {
+      return {
+        ok: false,
+        code: 'KEYCHAIN_UNSUPPORTED_PLATFORM',
+        error: `Keychain is not supported on ${keychain.platform}`
+      };
+    }
+    const session = await getSessionInfo();
+    if (isRemoteSshSession(session)) {
+      return {
+        ok: false,
+        code: 'SSH_UNSUPPORTED',
+        error: 'Zero-Patch 模式下暂不支持复用内置 SSH 通道原地换号'
+      };
+    }
+
+    const officialProbe = await keychain.probeOfficialSlot();
+    if (!officialProbe.exists) {
+      return {
+        ok: false,
+        code: 'NO_ACTIVE_KEYCHAIN_CREDENTIAL',
+        error: 'No active Antigravity credential found in system keychain.'
+      };
+    }
+
+    const settings = getSettings();
+    const activeEmail = normalizeEmail(session?.email);
+    const idRes = await keychain.probeOfficialIdentity();
+    const resolvedEmail = activeEmail || idRes?.email || null;
+    if (!resolvedEmail) {
+      return {
+        ok: false,
+        code: 'IDENTITY_UNKNOWN',
+        error: 'Unable to determine account email from session or keychain.'
+      };
+    }
+
+    const expectedEmail = settings.verifyIdentityBeforeBackup !== false ? activeEmail : null;
+    const slotId = makeSlotId(resolvedEmail);
+    const backupRes = await keychain.backupOfficialToVault({
+      slotId,
+      expectedEmail,
+      label: label || resolvedEmail
+    });
+    if (!backupRes.ok) {
+      return backupRes;
+    }
+
+    const meta = readMeta();
+    const existingIdx = meta.accounts.findIndex((a) => a.email === resolvedEmail);
+    const now = new Date().toISOString();
+    const record = {
+      id: existingIdx >= 0 ? meta.accounts[existingIdx].id : `acc_${crypto.randomBytes(6).toString('hex')}`,
+      slotId,
+      email: resolvedEmail,
+      label: (typeof label === 'string' && label.trim()) || (existingIdx >= 0 ? meta.accounts[existingIdx].label : resolvedEmail),
+      tier: session?.tier || (existingIdx >= 0 ? meta.accounts[existingIdx].tier : 'standard'),
+      savedAt: now,
+      lastSwitchedAt: existingIdx >= 0 ? meta.accounts[existingIdx].lastSwitchedAt : null
+    };
+
+    if (existingIdx >= 0) {
+      meta.accounts[existingIdx] = record;
+    } else {
+      meta.accounts.push(record);
+    }
+    meta.activeAccountId = record.id;
+    writeMeta(meta);
+
+    return { ok: true, account: record };
+  }
+
+  function updateAccountLabel({ accountId, label }) {
+    const cleanLabel = typeof label === 'string' ? label.trim() : '';
+    if (!cleanLabel) {
+      return { ok: false, code: 'INVALID_LABEL', error: 'Label must not be empty' };
+    }
+    const meta = readMeta();
+    const target = meta.accounts.find((a) => a.id === accountId);
+    if (!target) {
+      return { ok: false, code: 'ACCOUNT_NOT_FOUND', error: 'Account not found in Vault' };
+    }
+    target.label = cleanLabel;
+    writeMeta(meta);
+    return { ok: true, account: target };
+  }
+
+  async function deleteAccount({ accountId, confirm = false } = {}) {
+    if (confirm !== true) {
+      return {
+        ok: false,
+        code: 'CONFIRM_REQUIRED',
+        error: 'Two-step confirmation is required before deleting a Vault account.'
+      };
+    }
+    const meta = readMeta();
+    const idx = meta.accounts.findIndex((a) => a.id === accountId);
+    if (idx < 0) {
+      return { ok: false, code: 'ACCOUNT_NOT_FOUND', error: 'Account not found in Vault' };
+    }
+    const target = meta.accounts[idx];
+    const delRes = await keychain.deleteVaultSlot({ slotId: target.slotId });
+    if (!delRes.ok) {
+      return delRes;
+    }
+    meta.accounts.splice(idx, 1);
+    if (meta.activeAccountId === accountId) {
+      meta.activeAccountId = null;
+    }
+    writeMeta(meta);
+    return { ok: true, deletedId: accountId };
+  }
+
+  function writeJobFile(job) {
+    const tmpDir = path.join(os.tmpdir(), 'agy-plugin-accounts');
+    fsMod.mkdirSync(tmpDir, { recursive: true });
+    const jobFile = path.join(tmpDir, `job-${Date.now()}-${crypto.randomBytes(4).toString('hex')}.json`);
+    fsMod.writeFileSync(jobFile, JSON.stringify(job, null, 2), 'utf8');
+    return jobFile;
+  }
+
+  async function prepareColdSwitchGuard(confirm) {
+    if (!keychain.supported) {
+      return {
+        ok: false,
+        code: 'KEYCHAIN_UNSUPPORTED_PLATFORM',
+        error: `Keychain is not supported on ${keychain.platform}`
+      };
+    }
+    const session = await getSessionInfo();
+    if (isRemoteSshSession(session)) {
+      return {
+        ok: false,
+        code: 'SSH_UNSUPPORTED',
+        error: 'Zero-Patch 模式下暂不支持复用内置 SSH 通道原地换号'
+      };
+    }
+    if (confirm !== true) {
+      return {
+        ok: false,
+        code: 'CONFIRM_REQUIRED',
+        error: 'Cold switch requires explicit user confirmation.'
+      };
+    }
+    const settings = getSettings();
+    if (settings.requireCliCheck !== false) {
+      const cliProcs = getActiveCliProcesses();
+      if (cliProcs.length > 0) {
+        return {
+          ok: false,
+          code: 'ACTIVE_CLI_PROCESS',
+          pids: cliProcs.map((p) => p.pid),
+          error: `Detected ${cliProcs.length} running agy CLI process(es). Stop them before cold switching.`
+        };
+      }
+    }
+    return { ok: true, session, settings };
+  }
+
+  async function switchAccount({ accountId, confirm = false } = {}) {
+    const guard = await prepareColdSwitchGuard(confirm);
+    if (!guard.ok) return guard;
+
+    const meta = readMeta();
+    const target = meta.accounts.find((a) => a.id === accountId);
+    if (!target) {
+      return { ok: false, code: 'ACCOUNT_NOT_FOUND', error: 'Target account not found in Vault' };
+    }
+    const vaultProbe = await keychain.probeVaultSlot(target.slotId);
+    if (!vaultProbe.exists) {
+      return {
+        ok: false,
+        code: 'VAULT_CREDENTIAL_MISSING',
+        error: `Keychain credential missing for ${target.email}`
+      };
+    }
+
+    // Auto-backup current account if authenticated before switching away
+    let fromAccountId = meta.activeAccountId;
+    let fromSlotId = null;
+    if (guard.session?.email) {
+      const saveRes = await saveCurrentAccount();
+      if (!saveRes.ok && saveRes.code !== 'NO_ACTIVE_KEYCHAIN_CREDENTIAL') {
+        return saveRes;
+      }
+      if (saveRes.ok) {
+        fromAccountId = saveRes.account.id;
+        fromSlotId = saveRes.account.slotId;
+      }
+    }
+
+    target.lastSwitchedAt = new Date().toISOString();
+    meta.activeAccountId = target.id;
+    writeMeta(meta);
+
+    const pluginDataDir = storage.pluginDir || path.join(homeDir, '.agy-daddy', 'plugins-data', 'community.accounts');
+    const jobFile = writeJobFile({
+      mode: 'switch',
+      fromAccountId,
+      fromSlotId,
+      toAccountId: target.id,
+      toSlotId: target.slotId,
+      homeDir,
+      appSupportDir: path.join(homeDir, 'Library', 'Application Support', 'Antigravity'),
+      geminiDir: path.join(homeDir, '.gemini'),
+      onboardingDir: path.join(pluginDataDir, 'onboarding'),
+      resultFile: path.join(pluginDataDir, LAST_SWITCH_FILE),
+      preserveOnboarding: guard.settings.preserveOnboardingPerAccount !== false,
+      launcherCommand: guard.settings.launcherCommand || 'agy-daddy',
+      appPath: guard.settings.antigravityAppPath || '/Applications/Antigravity.app',
+      timeoutMs: (guard.settings.coldStopTimeoutSec || 15) * 1000
+    });
+
+    const spawnRes = spawnHelper(jobFile);
+    return {
+      ok: true,
+      mode: 'switch',
+      targetAccountId: target.id,
+      targetEmail: target.email,
+      helperPid: spawnRes?.pid || null
+    };
+  }
+
+  async function addNewAccount({ confirm = false } = {}) {
+    const guard = await prepareColdSwitchGuard(confirm);
+    if (!guard.ok) return guard;
+
+    const meta = readMeta();
+    let fromAccountId = meta.activeAccountId;
+    let fromSlotId = null;
+
+    // Backup current account without revoking its Refresh Token
+    const officialProbe = await keychain.probeOfficialSlot();
+    if (officialProbe.exists) {
+      const saveRes = await saveCurrentAccount();
+      if (!saveRes.ok) return saveRes;
+      fromAccountId = saveRes.account.id;
+      fromSlotId = saveRes.account.slotId;
+    }
+
+    const pluginDataDir = storage.pluginDir || path.join(homeDir, '.agy-daddy', 'plugins-data', 'community.accounts');
+    const jobFile = writeJobFile({
+      mode: 'add-new',
+      fromAccountId,
+      fromSlotId,
+      toAccountId: null,
+      toSlotId: null,
+      homeDir,
+      appSupportDir: path.join(homeDir, 'Library', 'Application Support', 'Antigravity'),
+      geminiDir: path.join(homeDir, '.gemini'),
+      onboardingDir: path.join(pluginDataDir, 'onboarding'),
+      resultFile: path.join(pluginDataDir, LAST_SWITCH_FILE),
+      preserveOnboarding: guard.settings.preserveOnboardingPerAccount !== false,
+      launcherCommand: guard.settings.launcherCommand || 'agy-daddy',
+      appPath: guard.settings.antigravityAppPath || '/Applications/Antigravity.app',
+      timeoutMs: (guard.settings.coldStopTimeoutSec || 15) * 1000
+    });
+
+    const spawnRes = spawnHelper(jobFile);
+    return {
+      ok: true,
+      mode: 'add-new',
+      backedUpAccountId: fromAccountId,
+      helperPid: spawnRes?.pid || null
+    };
+  }
+
+  return {
+    getState,
+    saveCurrentAccount,
+    updateAccountLabel,
+    deleteAccount,
+    switchAccount,
+    addNewAccount,
+    getActiveCliProcesses
+  };
+}
+
+module.exports = {
+  createAccountSwitcher,
+  isAgyCliProcess,
+  makeSlotId
+};

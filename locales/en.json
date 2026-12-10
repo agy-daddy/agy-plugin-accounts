@@ -1,0 +1,13 @@
+{
+  "plugin.name": "Multi-Account Cold Switcher (Keychain Vault)",
+  "badge.unauthenticated": "Not Signed In",
+  "badge.accounts": "Accounts",
+  "ssh.unsupported": "Zero-Patch mode does not support in-place account switching over built-in Remote SSH.",
+  "action.saveCurrent": "Save Current",
+  "action.addNew": "Add New Account",
+  "action.switch": "Switch",
+  "action.confirmSwitch": "Confirm Cold Switch",
+  "action.delete": "Delete",
+  "action.confirmDelete": "Confirm Delete",
+  "action.cancel": "Cancel"
+}

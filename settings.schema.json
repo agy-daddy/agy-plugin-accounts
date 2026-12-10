@@ -1,0 +1,129 @@
+{
+  "title": {
+    "zh-CN": "多账号冷切换设置",
+    "en": "Multi-Account Cold Switcher Settings"
+  },
+  "fields": [
+    {
+      "key": "showTopbarBadge",
+      "type": "boolean",
+      "default": true,
+      "label": {
+        "zh-CN": "在顶栏显示当前账号胶囊",
+        "en": "Show active account badge in topbar"
+      },
+      "description": {
+        "zh-CN": "在顶栏右侧展示当前账号并可一键展开多账号管理浮层",
+        "en": "Display current account status in topbar right cluster"
+      }
+    },
+    {
+      "key": "requireCliCheck",
+      "type": "boolean",
+      "default": true,
+      "label": {
+        "zh-CN": "切号前检测运行中的 agy CLI 进程",
+        "en": "Block cold switch when agy CLI is running"
+      },
+      "description": {
+        "zh-CN": "检测到活跃的 agy CLI 进程时拦截冷切，防止并发写入损坏凭证",
+        "en": "Prevent cold switching while agy CLI processes are active"
+      }
+    },
+    {
+      "key": "verifyIdentityBeforeBackup",
+      "type": "boolean",
+      "default": true,
+      "label": {
+        "zh-CN": "保存快照前校验会话与钥匙串身份一致性",
+        "en": "Verify session and keychain identity before backup"
+      },
+      "description": {
+        "zh-CN": "对比当前会话邮箱与系统钥匙串内嵌身份，防止误覆盖他人快照",
+        "en": "Compare active session email with keychain embedded identity to avoid overwriting"
+      }
+    },
+    {
+      "key": "preserveOnboardingPerAccount",
+      "type": "boolean",
+      "default": true,
+      "label": {
+        "zh-CN": "按账号备份与还原引导完成状态",
+        "en": "Backup and restore onboarding state per account"
+      },
+      "description": {
+        "zh-CN": "切换账号时保留各账号已完成的引导记录，避免重复弹出引导窗口",
+        "en": "Preserve onboarding completion records per account on switch"
+      }
+    },
+    {
+      "key": "launcherCommand",
+      "type": "string",
+      "default": "agy-daddy",
+      "placeholder": "agy-daddy",
+      "label": {
+        "zh-CN": "冷启恢复命令（Launcher）",
+        "en": "Cold relaunch command (Launcher)"
+      },
+      "description": {
+        "zh-CN": "冷切完成后用于重新带 CDP 拉起官方客户端的命令（不修改 .app）",
+        "en": "Launcher command used to relaunch Antigravity with CDP after cold switch"
+      }
+    },
+    {
+      "key": "antigravityAppPath",
+      "type": "string",
+      "default": "/Applications/Antigravity.app",
+      "placeholder": "/Applications/Antigravity.app",
+      "label": {
+        "zh-CN": "Antigravity 应用路径（只读启动目标）",
+        "en": "Antigravity App Path (read-only launch target)"
+      },
+      "description": {
+        "zh-CN": "仅用于探测与冷启拉起，插件绝不写入或修改应用包",
+        "en": "Used only for process inspection and relaunch; never modified"
+      }
+    },
+    {
+      "key": "coldStopTimeoutSec",
+      "type": "number",
+      "default": 15,
+      "min": 5,
+      "max": 60,
+      "label": {
+        "zh-CN": "冷停等待进程归零超时（秒）",
+        "en": "Cold stop process exit timeout (seconds)"
+      },
+      "description": {
+        "zh-CN": "等待 Antigravity 主进程与 language_server 退出的最长时间",
+        "en": "Max wait time for Antigravity and language_server processes to exit"
+      }
+    }
+  ],
+  "actions": [
+    {
+      "id": "open-accounts-panel",
+      "command": "accounts.openPanel",
+      "label": {
+        "zh-CN": "打开多账号管理面板",
+        "en": "Open Account Switcher"
+      }
+    },
+    {
+      "id": "save-current-account",
+      "command": "accounts.saveCurrent",
+      "label": {
+        "zh-CN": "保存当前账号快照",
+        "en": "Save Current Account Snapshot"
+      }
+    },
+    {
+      "id": "add-new-account",
+      "command": "accounts.addNew",
+      "label": {
+        "zh-CN": "添加新账号（冷切登录）",
+        "en": "Add New Account (Cold Switch)"
+      }
+    }
+  ]
+}
