@@ -16,14 +16,9 @@ permissions:
 
 jobs:
   test:
-    name: Tests (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os:
-          - ubuntu-latest
-          - macos-latest
+    name: Tests (macos-latest)
+    # test/plugin.test.js exercises macOS keychain-backed flows (non-darwin returns KEYCHAIN_UNSUPPORTED_PLATFORM)
+    runs-on: macos-latest
     defaults:
       run:
         working-directory: agy-plugin-accounts
