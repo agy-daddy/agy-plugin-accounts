@@ -1,0 +1,76 @@
+name: Plugin CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - macos-latest
+    defaults:
+      run:
+        working-directory: agy-plugin-accounts
+    steps:
+      - name: Checkout plugin
+        uses: actions/checkout@v5
+        with:
+          path: agy-plugin-accounts
+
+      # test/plugin.test.js requires agy-daddy-host sdk/mock-harness and manifest-validator
+      - name: Checkout agy-daddy host
+        uses: actions/checkout@v5
+        with:
+          repository: agy-daddy/agy-daddy
+          path: agy-daddy
+
+      - name: Setup Node.js 22.x
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22.x'
+
+      - name: Run tests
+        run: npm test
+        env:
+          AGY_DADDY_HOST_DIR: ${{ github.workspace }}/agy-daddy/agy-daddy-host
+
+  typecheck:
+    name: Typecheck (ubuntu-latest)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: agy-plugin-accounts
+    steps:
+      - name: Checkout plugin
+        uses: actions/checkout@v5
+        with:
+          path: agy-plugin-accounts
+
+      - name: Setup Node.js 22.x
+        uses: actions/setup-node@v5
+        with:
+          node-version: '22.x'
+          cache: npm
+          cache-dependency-path: agy-plugin-accounts/package-lock.json
+
+      - name: Install devDependencies
+        run: npm ci
+
+      - name: Run typecheck
+        run: npm run typecheck
