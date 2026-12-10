@@ -137,6 +137,24 @@ function createAccountSwitcher(options = {}) {
       });
     }
 
+    let sessionDiagnostic = null;
+    if (session?.rpcOk === false) {
+      sessionDiagnostic = {
+        code: session.diagnosticCode || 'RPC_FAILED',
+        message: session.diagnosticMessage || '无法连接 LanguageServer 获取登录态'
+      };
+    } else if (!activeEmail && keychain.supported && !officialProbe?.exists) {
+      sessionDiagnostic = {
+        code: 'OFFICIAL_SLOT_MISSING',
+        message: '未检测到官方钥匙串凭据槽位 (gemini / antigravity)'
+      };
+    } else if (!activeEmail && keychain.supported && officialProbe?.exists) {
+      sessionDiagnostic = {
+        code: session?.diagnosticCode || 'SESSION_UNAUTHENTICATED',
+        message: '检测到官方钥匙串槽位，但当前会话未返回登录邮箱，请点击「刷新」重试'
+      };
+    }
+
     return {
       supported: Boolean(keychain.supported),
       platform: keychain.platform,
@@ -147,6 +165,7 @@ function createAccountSwitcher(options = {}) {
         email: activeEmail,
         tier: session?.tier || null
       },
+      sessionDiagnostic,
       accounts: enrichedAccounts,
       activeAccountId: meta.activeAccountId,
       activeCliCount: getActiveCliProcesses().length,

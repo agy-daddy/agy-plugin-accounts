@@ -49,6 +49,7 @@
     "dom:read",
     "dom:write",
     "rpc:read",
+    "bridge:route",
     "fs:plugin-data",
     "fs:user-files",
     "process:spawn"
