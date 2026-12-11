@@ -246,6 +246,9 @@ function createAccountSwitcher(options = {}) {
     return { ok: true, account: record };
   }
 
+  /**
+   * @param {{ accountId?: string, label?: string }} opts
+   */
   function updateAccountLabel({ accountId, label }) {
     const cleanLabel = typeof label === 'string' ? label.trim() : '';
     if (!cleanLabel) {
@@ -261,6 +264,9 @@ function createAccountSwitcher(options = {}) {
     return { ok: true, account: target };
   }
 
+  /**
+   * @param {{ accountId?: string, confirm?: boolean }} [opts]
+   */
   async function deleteAccount({ accountId, confirm = false } = {}) {
     if (confirm !== true) {
       return {
@@ -333,6 +339,9 @@ function createAccountSwitcher(options = {}) {
     return { ok: true, session, settings };
   }
 
+  /**
+   * @param {{ accountId?: string, confirm?: boolean }} [opts]
+   */
   async function switchAccount({ accountId, confirm = false } = {}) {
     const guard = await prepareColdSwitchGuard(confirm);
     if (!guard.ok) return guard;

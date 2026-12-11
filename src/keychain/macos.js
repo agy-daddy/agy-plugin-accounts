@@ -273,6 +273,9 @@ function createMacosKeychainAdapter(options = {}) {
       const identity = extractEmbeddedIdentity(readRes.secret);
       return { ok: true, ...identity };
     },
+    /**
+     * @param {{ slotId?: string, expectedEmail?: string | null, label?: string | null }} [opts]
+     */
     async backupOfficialToVault({ slotId, expectedEmail = null, label = null } = {}) {
       const safeSlot = validateKeychainToken(slotId, 'slotId');
       const readRes = await readSecretInMemory(OFFICIAL_SERVICE, OFFICIAL_ACCOUNT);
@@ -302,6 +305,9 @@ function createMacosKeychainAdapter(options = {}) {
         identity
       };
     },
+    /**
+     * @param {{ slotId?: string }} [opts]
+     */
     async restoreVaultToOfficial({ slotId } = {}) {
       const safeSlot = validateKeychainToken(slotId, 'slotId');
       const readRes = await readSecretInMemory(VAULT_SERVICE, safeSlot);
@@ -323,6 +329,9 @@ function createMacosKeychainAdapter(options = {}) {
     deleteOfficialSlot() {
       return deleteSlot(OFFICIAL_SERVICE, OFFICIAL_ACCOUNT);
     },
+    /**
+     * @param {{ slotId?: string }} [opts]
+     */
     deleteVaultSlot({ slotId } = {}) {
       const safeSlot = validateKeychainToken(slotId, 'slotId');
       return deleteSlot(VAULT_SERVICE, safeSlot);
