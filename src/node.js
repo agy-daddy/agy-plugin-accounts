@@ -33,21 +33,25 @@ function sanitizeRpcErrorMessage(err) {
 function classifyRpcDiagnostic(err) {
   const code = String(err?.code || '').toUpperCase();
   const msg = String(err?.message || '');
+  const detail = sanitizeRpcErrorMessage(err);
   if (code.includes('TIMEOUT') || /timed?\s*out/i.test(msg)) {
     return {
       diagnosticCode: 'RPC_TIMEOUT',
-      diagnosticMessage: `LanguageServer GetUserStatus 超时 (${sanitizeRpcErrorMessage(err)})`
+      diagnosticDetail: detail,
+      diagnosticMessage: `LanguageServer GetUserStatus timed out (${detail})`
     };
   }
   if (code === 'ECONNREFUSED' || /ECONNREFUSED|unavailable|not ready|discover/i.test(msg)) {
     return {
       diagnosticCode: 'RPC_UNAVAILABLE',
-      diagnosticMessage: `LanguageServer 暂未就绪 (${sanitizeRpcErrorMessage(err)})`
+      diagnosticDetail: detail,
+      diagnosticMessage: `LanguageServer is not ready yet (${detail})`
     };
   }
   return {
     diagnosticCode: 'RPC_FAILED',
-    diagnosticMessage: `GetUserStatus 调用失败: ${sanitizeRpcErrorMessage(err)}`
+    diagnosticDetail: detail,
+    diagnosticMessage: `GetUserStatus request failed: ${detail}`
   };
 }
 
@@ -89,7 +93,8 @@ async function activate(host) {
         isRemoteSsh: false,
         rpcOk: false,
         diagnosticCode: 'RPC_UNAVAILABLE',
-        diagnosticMessage: '宿主 RPC 能力不可用'
+        diagnosticDetail: 'Host RPC unavailable',
+        diagnosticMessage: 'Host RPC capability is unavailable'
       };
     }
     try {

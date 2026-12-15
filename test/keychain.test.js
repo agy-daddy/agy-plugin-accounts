@@ -108,6 +108,25 @@ test('extractEmbeddedIdentity parses JSON and JWT without exposing tokens', () =
   assert.equal(Object.keys(id).includes('refresh_token'), false);
 });
 
+test('extractEmbeddedIdentity unpacks go-keyring-base64: prefix in memory without exposing tokens', () => {
+  const jsonSecret = JSON.stringify({
+    email: 'Carol@Example.com',
+    sub: 'sub_carol',
+    refresh_token: 'rt_secret_carol'
+  });
+  const prefixedJson = `go-keyring-base64:${Buffer.from(jsonSecret, 'utf8').toString('base64')}`;
+  const idFromJson = extractEmbeddedIdentity(prefixedJson);
+  assert.deepEqual(idFromJson, { email: 'carol@example.com', sub: 'sub_carol' });
+  assert.equal(Object.keys(idFromJson).includes('refresh_token'), false);
+
+  const jwtPayload = Buffer.from(JSON.stringify({ email: 'Dave@Example.com', sub: 'sub_dave' })).toString('base64url');
+  const prefixedJwt = `go-keyring-base64:${Buffer.from(`h.${jwtPayload}.s`, 'utf8').toString('base64')}`;
+  assert.deepEqual(extractEmbeddedIdentity(prefixedJwt), { email: 'dave@example.com', sub: 'sub_dave' });
+
+  assert.deepEqual(extractEmbeddedIdentity('go-keyring-base64:'), { email: null, sub: null });
+  assert.deepEqual(extractEmbeddedIdentity('go-keyring-base64:!!!invalid!!!'), { email: null, sub: null });
+});
+
 test('macOS keychain adapter probes without -w, guards identity mismatch, and never puts secrets in argv', async () => {
   const secretPayload = JSON.stringify({ email: 'alice@example.com', refresh_token: 'rt_alice_super_secret' });
   const store = new Map([

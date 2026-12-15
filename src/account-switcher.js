@@ -141,17 +141,18 @@ function createAccountSwitcher(options = {}) {
     if (session?.rpcOk === false) {
       sessionDiagnostic = {
         code: session.diagnosticCode || 'RPC_FAILED',
-        message: session.diagnosticMessage || '无法连接 LanguageServer 获取登录态'
+        detail: session.diagnosticDetail || null,
+        message: session.diagnosticMessage || 'Failed to connect to LanguageServer'
       };
     } else if (!activeEmail && keychain.supported && !officialProbe?.exists) {
       sessionDiagnostic = {
         code: 'OFFICIAL_SLOT_MISSING',
-        message: '未检测到官方钥匙串凭据槽位 (gemini / antigravity)'
+        message: 'Official keychain credential slot (gemini / antigravity) was not found'
       };
     } else if (!activeEmail && keychain.supported && officialProbe?.exists) {
       sessionDiagnostic = {
         code: session?.diagnosticCode || 'SESSION_UNAUTHENTICATED',
-        message: '检测到官方钥匙串槽位，但当前会话未返回登录邮箱，请点击「刷新」重试'
+        message: 'Official keychain slot exists, but the active session has no email'
       };
     }
 
@@ -178,6 +179,7 @@ function createAccountSwitcher(options = {}) {
       return {
         ok: false,
         code: 'KEYCHAIN_UNSUPPORTED_PLATFORM',
+        platform: keychain.platform,
         error: `Keychain is not supported on ${keychain.platform}`
       };
     }
@@ -186,7 +188,7 @@ function createAccountSwitcher(options = {}) {
       return {
         ok: false,
         code: 'SSH_UNSUPPORTED',
-        error: 'Zero-Patch 模式下暂不支持复用内置 SSH 通道原地换号'
+        error: 'Zero-Patch mode does not support in-place account switching over built-in Remote SSH.'
       };
     }
 
@@ -306,6 +308,7 @@ function createAccountSwitcher(options = {}) {
       return {
         ok: false,
         code: 'KEYCHAIN_UNSUPPORTED_PLATFORM',
+        platform: keychain.platform,
         error: `Keychain is not supported on ${keychain.platform}`
       };
     }
@@ -314,7 +317,7 @@ function createAccountSwitcher(options = {}) {
       return {
         ok: false,
         code: 'SSH_UNSUPPORTED',
-        error: 'Zero-Patch 模式下暂不支持复用内置 SSH 通道原地换号'
+        error: 'Zero-Patch mode does not support in-place account switching over built-in Remote SSH.'
       };
     }
     if (confirm !== true) {
@@ -331,6 +334,7 @@ function createAccountSwitcher(options = {}) {
         return {
           ok: false,
           code: 'ACTIVE_CLI_PROCESS',
+          count: cliProcs.length,
           pids: cliProcs.map((p) => p.pid),
           error: `Detected ${cliProcs.length} running agy CLI process(es). Stop them before cold switching.`
         };
@@ -356,6 +360,7 @@ function createAccountSwitcher(options = {}) {
       return {
         ok: false,
         code: 'VAULT_CREDENTIAL_MISSING',
+        email: target.email,
         error: `Keychain credential missing for ${target.email}`
       };
     }
