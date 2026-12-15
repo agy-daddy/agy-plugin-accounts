@@ -5,19 +5,6 @@
   },
   "fields": [
     {
-      "key": "showTopbarBadge",
-      "type": "boolean",
-      "default": true,
-      "label": {
-        "zh-CN": "在顶栏显示当前账号胶囊",
-        "en": "Show active account badge in topbar"
-      },
-      "description": {
-        "zh-CN": "在顶栏右侧展示当前账号并可一键展开多账号管理浮层",
-        "en": "Display current account status in topbar right cluster"
-      }
-    },
-    {
       "key": "requireCliCheck",
       "type": "boolean",
       "default": true,

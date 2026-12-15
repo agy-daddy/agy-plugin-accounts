@@ -148,11 +148,13 @@ test('addNewAccount decouples from cold-switch guard, ignores active agy CLI, pr
     assert.equal(blockedSwitch.code, 'ACTIVE_CLI_PROCESS');
     assert.equal(blockedSwitch.count, 1);
 
-    // Once CLI process stops, switchAccount proceeds with cold-switch helper
+    // Once CLI process stops, switchAccount (CLI pool) restores directly without cold-switch helper
     procs = [];
     const okSwitch = await switcher.switchAccount({ accountId: addBob.account.id, confirm: true });
     assert.equal(okSwitch.ok, true);
-    assert.equal(spawnedJobs.length, 1);
+    assert.equal(okSwitch.mode, 'cli-switch');
+    assert.equal(spawnedJobs.length, 0);
+    assert.equal(kc._map.get('gemini/antigravity'), kc._map.get(`vault/${addBob.account.slotId}`));
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

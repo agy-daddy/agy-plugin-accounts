@@ -42,6 +42,18 @@ function createUnsupportedKeychainAdapter(platform) {
     },
     async deleteVaultSlot() {
       return fail();
+    },
+    async probeGuiVaultSlot() {
+      return { exists: false, supported: false, platform };
+    },
+    async writeGuiVaultSlot() {
+      return fail();
+    },
+    async readGuiVaultSlot() {
+      return fail();
+    },
+    async deleteGuiVaultSlot() {
+      return fail();
     }
   };
 }

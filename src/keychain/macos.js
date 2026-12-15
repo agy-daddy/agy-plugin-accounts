@@ -5,6 +5,7 @@ const {
   OFFICIAL_SERVICE,
   OFFICIAL_ACCOUNT,
   VAULT_SERVICE,
+  GUI_VAULT_SERVICE,
   SECURITY_BIN
 } = require('./constants');
 
@@ -366,6 +367,42 @@ function createMacosKeychainAdapter(options = {}) {
     deleteVaultSlot({ slotId } = {}) {
       const safeSlot = validateKeychainToken(slotId, 'slotId');
       return deleteSlot(VAULT_SERVICE, safeSlot);
+    },
+    probeGuiVaultSlot(slotId) {
+      return probeSlot(GUI_VAULT_SERVICE, slotId);
+    },
+    /**
+     * Write a GUI credential snapshot directly to the GUI Vault Keychain namespace.
+     * @param {{ slotId?: string, secret?: string, label?: string | null }} [opts]
+     */
+    async writeGuiVaultSlot({ slotId, secret, label = null } = {}) {
+      const safeSlot = validateKeychainToken(slotId, 'slotId');
+      const writeRes = await writeSecretInMemory(
+        GUI_VAULT_SERVICE,
+        safeSlot,
+        secret,
+        label || `Agy-Daddy GUI Vault (${safeSlot})`
+      );
+      if (!writeRes.ok) return writeRes;
+      return {
+        ok: true,
+        slotId: safeSlot
+      };
+    },
+    /**
+     * Read a GUI credential snapshot from the GUI Vault Keychain namespace into memory.
+     * @param {{ slotId?: string }} [opts]
+     */
+    async readGuiVaultSlot({ slotId } = {}) {
+      const safeSlot = validateKeychainToken(slotId, 'slotId');
+      return readSecretInMemory(GUI_VAULT_SERVICE, safeSlot);
+    },
+    /**
+     * @param {{ slotId?: string }} [opts]
+     */
+    deleteGuiVaultSlot({ slotId } = {}) {
+      const safeSlot = validateKeychainToken(slotId, 'slotId');
+      return deleteSlot(GUI_VAULT_SERVICE, safeSlot);
     }
   };
 }

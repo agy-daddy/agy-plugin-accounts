@@ -1,9 +1,10 @@
 'use strict';
 
 const { createAccountSwitcher } = require('./account-switcher');
+const { buildTrayMenuDef } = require('./tray-menu');
+const { extractLocaleFromState, normalizeLocale } = require('./i18n');
 
 const DEFAULT_SETTINGS = Object.freeze({
-  showTopbarBadge: true,
   requireCliCheck: true,
   verifyIdentityBeforeBackup: true,
   preserveOnboardingPerAccount: true,
@@ -121,6 +122,13 @@ async function activate(host) {
     }
   }
 
+  let currentLocale = normalizeLocale(
+    extractLocaleFromState(host.state?.get?.('state:host.locale@1'))
+  ) || 'zh-CN';
+  let trayHandle = null;
+  let postSwitchTimer = null;
+  let disposed = false;
+
   const switcher = createAccountSwitcher({
     storage: host.storage,
     getSettings: readSettings,
@@ -130,13 +138,53 @@ async function activate(host) {
     }
   });
 
+  function buildCurrentTrayDef(state) {
+    return buildTrayMenuDef(
+      state,
+      {
+        onSaveCurrent: (payload) => serviceMethods.saveCurrent(payload),
+        onSwitchAccount: (payload) => serviceMethods.switchAccount(payload),
+        onAddNewAccount: (payload) => serviceMethods.addNewAccount(payload),
+        onCancelAddAccount: () => serviceMethods.cancelAddAccount(),
+        onDeleteAccount: (payload) => serviceMethods.deleteAccount(payload),
+        onRefresh: () => serviceMethods.getState()
+      },
+      { locale: currentLocale }
+    );
+  }
+
+  async function syncTrayMenu(state) {
+    if (disposed || !host.tray?.registerMenuItem) return;
+    const def = buildCurrentTrayDef(state);
+    if (!trayHandle) {
+      trayHandle = await host.tray.registerMenuItem(def);
+    } else {
+      await trayHandle.update(def);
+    }
+  }
+
+  function schedulePostHelperRefresh(res) {
+    if (!res?.helperPid || disposed) return;
+    if (postSwitchTimer) {
+      clearTimeout(postSwitchTimer);
+    }
+    postSwitchTimer = setTimeout(() => {
+      postSwitchTimer = null;
+      if (!disposed) {
+        void publishState().catch(() => {});
+      }
+    }, 3000);
+  }
+
   async function publishState() {
+    if (disposed) return null;
     const state = await switcher.getState();
     host.state.set('state:accounts.vault@1', {
       ...state,
       settings: readSettings(),
       updatedAt: new Date().toISOString()
     });
+    await syncTrayMenu(state).catch(() => {});
     return state;
   }
 
@@ -162,11 +210,13 @@ async function activate(host) {
     async switchAccount(payload = {}) {
       const res = await switcher.switchAccount(payload);
       await publishState();
+      schedulePostHelperRefresh(res);
       return res;
     },
     async addNewAccount(payload = {}) {
       const res = await switcher.addNewAccount(payload);
       await publishState();
+      schedulePostHelperRefresh(res);
       return res;
     },
     async cancelAddAccount() {
@@ -175,6 +225,14 @@ async function activate(host) {
       return res;
     }
   };
+
+  const stopLocale = host.state?.subscribe?.('state:host.locale@1', (nextLocaleState) => {
+    const next = extractLocaleFromState(nextLocaleState);
+    if (next && next !== currentLocale) {
+      currentLocale = next;
+      void publishState().catch(() => {});
+    }
+  });
 
   const stopSettings = host.settings?.onChange?.(() => {
     void publishState();
@@ -214,7 +272,27 @@ async function activate(host) {
 
   await publishState();
 
-  disposers.push(stopSettings, stopSvc, stopOpen, stopSave, stopRefresh, stopAddNew, ...stopRoutes);
+  disposers.push(
+    () => {
+      disposed = true;
+      if (postSwitchTimer) {
+        clearTimeout(postSwitchTimer);
+        postSwitchTimer = null;
+      }
+      if (trayHandle?.dispose) {
+        void Promise.resolve(trayHandle.dispose()).catch(() => {});
+        trayHandle = null;
+      }
+    },
+    stopLocale,
+    stopSettings,
+    stopSvc,
+    stopOpen,
+    stopSave,
+    stopRefresh,
+    stopAddNew,
+    ...stopRoutes
+  );
 }
 
 async function deactivate() {
