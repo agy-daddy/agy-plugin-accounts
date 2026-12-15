@@ -75,6 +75,7 @@
   "error.ADD_ACCOUNT_TIMEOUT": "独立登录等待超时，已自动终止并清理临时目录。",
   "error.ISOLATED_LOGIN_FAILED": "独立 agy login 认证失败（退出码 {exitCode}）。",
   "error.ISOLATED_CREDENTIAL_MISSING": "独立登录已完成，但未检测到包含邮箱的有效凭据。",
+  "error.OFFICIAL_SLOT_DRIFT_DETECTED": "检测到官方钥匙串槽位在独立登录期间发生变化，已中止写入 Vault 以防账号状态不一致。",
   "error.NO_ACTIVE_ADD_ACCOUNT": "当前没有正在进行的添加账号流程。",
   "error.BRIDGE_UNAVAILABLE": "宿主 Bridge 通道不可用。",
   "error.UNKNOWN_ACTION": "未知账号操作：{method}",
