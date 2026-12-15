@@ -98,6 +98,7 @@ async function stopAndWaitForZeroProcesses(options = {}) {
     return {
       ok: false,
       code: 'PROCESS_EXIT_TIMEOUT',
+      remainingCount: active.length,
       signaledPids,
       remainingPids: active.map((p) => p.pid),
       error: `Timed out waiting for ${active.length} Antigravity process(es) to exit`
@@ -271,6 +272,7 @@ async function runColdSwitch(job, deps = {}) {
     const out = {
       ok: false,
       code: stopRes.code,
+      remainingCount: stopRes.remainingCount,
       mode: job.mode,
       fromAccountId: job.fromAccountId || null,
       toAccountId: job.toAccountId || null,

@@ -1,6 +1,13 @@
 'use strict';
 
 const { ACCOUNTS_STYLES } = require('./styles');
+const {
+  extractLocaleFromState,
+  normalizeLocale,
+  t,
+  formatErrorCode,
+  formatDiagnostic
+} = require('./i18n');
 
 const DEFAULT_SETTINGS = Object.freeze({
   showTopbarBadge: true
@@ -59,7 +66,7 @@ async function mount(ctx) {
     // Fallback to default state and live Bridge fetch below
   }
 
-  let feedback = null; // { kind: 'ok'|'warn'|'error', text: string }
+  let feedback = null; // { kind: 'ok'|'warn'|'error', key?: string, vars?: Record<string, any>, code?: string, params?: any, fallbackText?: string, text?: string }
   let pendingAction = null; // string | null
   let disposed = false;
   let confirmingSwitchId = null;
@@ -70,6 +77,30 @@ async function mount(ctx) {
   let popBodyEl = null;
   let stopUnit = null;
   let popoverHandle = null;
+  let cachedHostLocale = '';
+
+  function resolveActiveLocale() {
+    if (cachedHostLocale) return cachedHostLocale;
+    const fromState = extractLocaleFromState(ctx.state?.get?.('state:host.locale@1'));
+    if (fromState) return fromState;
+    const ctxAny = /** @type {any} */ (ctx);
+    if (ctxAny.locale) return normalizeLocale(ctxAny.locale) || 'en';
+    if (ctxAny.i18n?.locale) return normalizeLocale(ctxAny.i18n.locale) || 'en';
+    const docLang = globalThis.document?.documentElement?.lang;
+    if (docLang) return normalizeLocale(docLang) || 'en';
+    return 'zh-CN';
+  }
+
+  function resolveFeedbackText(fb, locale) {
+    if (!fb) return '';
+    if (fb.code) {
+      return formatErrorCode(locale, fb.code, fb.params, fb.fallbackText);
+    }
+    if (fb.key) {
+      return t(locale, fb.key, fb.vars || {});
+    }
+    return fb.text || '';
+  }
 
   const stopStyles = ctx.styles?.inject?.(ACCOUNTS_STYLES, {
     scope: 'shadow',
@@ -79,12 +110,14 @@ async function mount(ctx) {
   async function callAccounts(method, payload, { silent = false } = {}) {
     const route = ACCOUNT_ROUTE_MAP[method];
     if (!route || typeof ctx.bridge?.post !== 'function') {
-      const msg = !route ? `未知账号操作: ${method}` : '宿主 Bridge 通道不可用';
+      const code = !route ? 'UNKNOWN_ACTION' : 'BRIDGE_UNAVAILABLE';
+      const params = !route ? { method } : {};
+      const msg = formatErrorCode(resolveActiveLocale(), code, params);
       if (!silent) {
-        feedback = { kind: 'error', text: msg };
+        feedback = { kind: 'error', code, params };
         renderBody();
       }
-      return { ok: false, code: 'BRIDGE_UNAVAILABLE', error: msg };
+      return { ok: false, code, error: msg };
     }
 
     pendingAction = method;
@@ -99,15 +132,22 @@ async function mount(ctx) {
         }
         syncUnit();
       } else if (res && res.ok === false) {
-        if (!silent) feedback = { kind: 'error', text: res.error || res.code || '操作失败' };
+        if (!silent) {
+          feedback = {
+            kind: 'error',
+            code: res.code || 'UNKNOWN',
+            params: res,
+            fallbackText: res.error || ''
+          };
+        }
       } else if (method === 'saveCurrent' && res?.ok) {
-        feedback = { kind: 'ok', text: `已保存快照：${res.account?.email || ''}` };
+        feedback = { kind: 'ok', key: 'feedback.saved', vars: { email: res.account?.email || '' } };
       } else if (method === 'deleteAccount' && res?.ok) {
-        feedback = { kind: 'ok', text: '已从系统钥匙串 Vault 移除快照' };
+        feedback = { kind: 'ok', key: 'feedback.deleted' };
       } else if (method === 'updateLabel' && res?.ok) {
-        feedback = { kind: 'ok', text: '备注已更新' };
+        feedback = { kind: 'ok', key: 'feedback.labelUpdated' };
       } else if ((method === 'switchAccount' || method === 'addNewAccount') && res?.ok) {
-        feedback = { kind: 'ok', text: '冷切换工作进程已启动，正在安全重启客户端…' };
+        feedback = { kind: 'ok', key: 'feedback.coldSwitchStarted' };
       }
       return res;
     } catch (err) {
@@ -124,11 +164,14 @@ async function mount(ctx) {
   }
 
   function formatBadgeLabel() {
-    if (vaultState?.isRemoteSsh) return 'SSH (只读)';
+    const locale = resolveActiveLocale();
+    if (vaultState?.isRemoteSsh) return t(locale, 'badge.sshReadonly');
     const email = vaultState?.activeSession?.email;
     if (!email) {
       const count = Array.isArray(vaultState?.accounts) ? vaultState.accounts.length : 0;
-      return count > 0 ? `未登录 (${count})` : '多账号';
+      return count > 0
+        ? t(locale, 'badge.unauthenticatedCount', { count })
+        : t(locale, 'badge.accounts');
     }
     const activeAcc = (vaultState.accounts || []).find((a) => a.email === email);
     const raw = activeAcc?.label || email.split('@')[0];
@@ -141,6 +184,7 @@ async function mount(ctx) {
     if (!bodyNode || !doc?.createElement) return;
     bodyNode.innerHTML = '';
 
+    const locale = resolveActiveLocale();
     const root = createEl(doc, 'div', 'agy-acc-root');
     const accounts = Array.isArray(vaultState?.accounts) ? vaultState.accounts : [];
     const activeEmail = vaultState?.activeSession?.email || null;
@@ -158,7 +202,7 @@ async function mount(ctx) {
           doc,
           'div',
           'agy-acc-banner agy-acc-banner--warn',
-          'Zero-Patch 模式下暂不支持复用内置 SSH 通道原地换号'
+          t(locale, 'ssh.unsupported')
         )
       );
     }
@@ -170,50 +214,56 @@ async function mount(ctx) {
           doc,
           'div',
           'agy-acc-banner agy-acc-banner--warn',
-          `当前平台 (${vaultState?.platform || 'unknown'}) 暂不支持系统钥匙串 Vault，插件拒绝明文降级。`
+          t(locale, 'platform.unsupported', { platform: vaultState?.platform || 'unknown' })
         )
       );
     }
 
     // 3. Feedback banner
-    if (feedback?.text) {
+    const feedbackText = resolveFeedbackText(feedback, locale);
+    if (feedbackText) {
       const cls =
         feedback.kind === 'error'
           ? 'agy-acc-banner agy-acc-banner--error'
           : feedback.kind === 'warn'
             ? 'agy-acc-banner agy-acc-banner--warn'
             : 'agy-acc-banner agy-acc-banner--ok';
-      root.appendChild(createEl(doc, 'div', cls, feedback.text));
+      root.appendChild(createEl(doc, 'div', cls, feedbackText));
     }
 
     // 3b. Session diagnostic banner when unauthenticated
-    if (!activeEmail && sessionDiag?.message && !isSsh && isSupported) {
+    if (!activeEmail && (sessionDiag?.code || sessionDiag?.message) && !isSsh && isSupported) {
       const isRpcErr = String(sessionDiag.code || '').startsWith('RPC_');
       const diagCls = isRpcErr ? 'agy-acc-banner agy-acc-banner--error' : 'agy-acc-banner agy-acc-banner--warn';
-      root.appendChild(createEl(doc, 'div', diagCls, `[${sessionDiag.code || 'DIAG'}] ${sessionDiag.message}`));
+      const diagText = formatDiagnostic(locale, sessionDiag);
+      root.appendChild(createEl(doc, 'div', diagCls, `[${sessionDiag.code || 'DIAG'}] ${diagText}`));
     }
 
     // 4. Last cold-switch result banner
     if (vaultState?.lastSwitchResult) {
       const last = vaultState.lastSwitchResult;
       const cls = last.ok ? 'agy-acc-banner agy-acc-banner--ok' : 'agy-acc-banner agy-acc-banner--error';
+      const modeLabel = t(locale, last.mode === 'add-new' ? 'lastSwitch.mode.addNew' : 'lastSwitch.mode.switch');
       const msg = last.ok
-        ? `上次冷切成功 (${last.mode === 'add-new' ? '添加新账号' : '切换账号'})`
-        : `上次冷切失败 [${last.code || 'ERROR'}]: ${last.error || ''}`;
+        ? t(locale, 'lastSwitch.ok', { modeLabel })
+        : t(locale, 'lastSwitch.failed', {
+          code: last.code || 'ERROR',
+          error: formatErrorCode(locale, last.code, last, last.error || '')
+        });
       root.appendChild(createEl(doc, 'div', cls, msg));
     }
 
     // 5. Unauthenticated quick-switch bar
     if (!activeEmail && accounts.length > 0 && !actionsDisabled) {
       const quick = createEl(doc, 'div', 'agy-acc-card');
-      quick.appendChild(createEl(doc, 'div', 'agy-acc-title', '当前未登录 · 快捷切回已有账号'));
+      quick.appendChild(createEl(doc, 'div', 'agy-acc-title', t(locale, 'quickSwitch.title')));
       const quickActions = createEl(doc, 'div', 'agy-acc-actions');
       for (const acc of accounts.slice(0, 3)) {
         const btn = createEl(
           doc,
           'button',
           'agy-acc-btn agy-acc-btn--primary',
-          `切回 ${acc.label || acc.email}`
+          t(locale, 'quickSwitch.button', { name: acc.label || acc.email })
         );
         btn.type = 'button';
         btn.addEventListener('click', () => {
@@ -235,12 +285,12 @@ async function mount(ctx) {
     const sessionTitle = activeEmail
       ? activeEmail
       : String(sessionDiag?.code || '').startsWith('RPC_')
-        ? `登录态检测失败 (${sessionDiag.code})`
-        : '当前未登录';
+        ? t(locale, 'session.checkFailed', { code: sessionDiag.code })
+        : t(locale, 'session.unauthenticated');
     infoCol.appendChild(createEl(doc, 'div', 'agy-acc-title', sessionTitle));
     const subtitle = activeEmail && activeTier
-      ? `${activeTier} · 系统钥匙串 Vault · 已存 ${accounts.length} 个账号`
-      : `系统钥匙串 Vault · 已存 ${accounts.length} 个账号`;
+      ? t(locale, 'session.subtitleWithTier', { tier: activeTier, count: accounts.length })
+      : t(locale, 'session.subtitle', { count: accounts.length });
     infoCol.appendChild(createEl(doc, 'div', 'agy-acc-muted', subtitle));
     headerRow.appendChild(infoCol);
 
@@ -248,7 +298,7 @@ async function mount(ctx) {
       doc,
       'button',
       'agy-acc-btn',
-      pendingAction === 'getState' ? '刷新中…' : '刷新'
+      pendingAction === 'getState' ? t(locale, 'action.refreshing') : t(locale, 'action.refresh')
     );
     refreshBtn.type = 'button';
     refreshBtn.disabled = isBusy;
@@ -263,7 +313,7 @@ async function mount(ctx) {
       doc,
       'button',
       'agy-acc-btn agy-acc-btn--primary',
-      pendingAction === 'saveCurrent' ? '保存中…' : '保存当前账号'
+      pendingAction === 'saveCurrent' ? t(locale, 'action.saving') : t(locale, 'action.saveCurrent')
     );
     saveBtn.type = 'button';
     saveBtn.disabled = actionsDisabled || !activeEmail;
@@ -272,7 +322,7 @@ async function mount(ctx) {
     });
     topActions.appendChild(saveBtn);
 
-    const addBtn = createEl(doc, 'button', 'agy-acc-btn', '添加新账号');
+    const addBtn = createEl(doc, 'button', 'agy-acc-btn', t(locale, 'action.addNew'));
     addBtn.type = 'button';
     addBtn.disabled = actionsDisabled;
     addBtn.addEventListener('click', () => {
@@ -291,17 +341,17 @@ async function mount(ctx) {
           doc,
           'div',
           null,
-          '将先自动备份当前账号（不吊销原 Refresh Token），随后冷停客户端进入新号登录。'
+          t(locale, 'confirm.addNewDesc')
         )
       );
       const row = createEl(doc, 'div', 'agy-acc-actions');
-      const okBtn = createEl(doc, 'button', 'agy-acc-btn agy-acc-btn--primary', '确认冷切添加');
+      const okBtn = createEl(doc, 'button', 'agy-acc-btn agy-acc-btn--primary', t(locale, 'action.confirmAddNew'));
       okBtn.type = 'button';
       okBtn.addEventListener('click', () => {
         confirmingAddNew = false;
         void callAccounts('addNewAccount', { confirm: true });
       });
-      const cancelBtn = createEl(doc, 'button', 'agy-acc-btn', '取消');
+      const cancelBtn = createEl(doc, 'button', 'agy-acc-btn', t(locale, 'action.cancel'));
       cancelBtn.type = 'button';
       cancelBtn.addEventListener('click', () => {
         confirmingAddNew = false;
@@ -323,7 +373,7 @@ async function mount(ctx) {
           doc,
           'div',
           'agy-acc-empty',
-          '暂无已保存快照。登录后点击「保存当前账号」即可存入系统钥匙串（零明文落盘）。'
+          t(locale, 'vault.empty')
         )
       );
     } else {
@@ -341,9 +391,9 @@ async function mount(ctx) {
         top.appendChild(meta);
 
         if (acc.isActive) {
-          top.appendChild(createEl(doc, 'span', 'agy-acc-pill', '当前'));
+          top.appendChild(createEl(doc, 'span', 'agy-acc-pill', t(locale, 'pill.active')));
         } else if (!acc.vaultExists) {
-          top.appendChild(createEl(doc, 'span', 'agy-acc-pill', '钥匙串缺失'));
+          top.appendChild(createEl(doc, 'span', 'agy-acc-pill', t(locale, 'pill.vaultMissing')));
         }
         item.appendChild(top);
 
@@ -357,14 +407,14 @@ async function mount(ctx) {
           item.appendChild(input);
 
           const editRow = createEl(doc, 'div', 'agy-acc-actions');
-          const saveLblBtn = createEl(doc, 'button', 'agy-acc-btn agy-acc-btn--primary', '保存备注');
+          const saveLblBtn = createEl(doc, 'button', 'agy-acc-btn agy-acc-btn--primary', t(locale, 'action.saveLabel'));
           saveLblBtn.type = 'button';
           saveLblBtn.addEventListener('click', () => {
             const draft = editingLabelDraft;
             editingLabelId = null;
             void callAccounts('updateLabel', { accountId: acc.id, label: draft });
           });
-          const cancelLblBtn = createEl(doc, 'button', 'agy-acc-btn', '取消');
+          const cancelLblBtn = createEl(doc, 'button', 'agy-acc-btn', t(locale, 'action.cancel'));
           cancelLblBtn.type = 'button';
           cancelLblBtn.addEventListener('click', () => {
             editingLabelId = null;
@@ -375,7 +425,7 @@ async function mount(ctx) {
           item.appendChild(editRow);
         } else {
           const itemActions = createEl(doc, 'div', 'agy-acc-actions');
-          const switchBtn = createEl(doc, 'button', 'agy-acc-btn agy-acc-btn--primary', '切换');
+          const switchBtn = createEl(doc, 'button', 'agy-acc-btn agy-acc-btn--primary', t(locale, 'action.switch'));
           switchBtn.type = 'button';
           switchBtn.disabled = actionsDisabled || acc.isActive || !acc.vaultExists;
           switchBtn.addEventListener('click', () => {
@@ -386,7 +436,7 @@ async function mount(ctx) {
           });
           itemActions.appendChild(switchBtn);
 
-          const editBtn = createEl(doc, 'button', 'agy-acc-btn', '备注');
+          const editBtn = createEl(doc, 'button', 'agy-acc-btn', t(locale, 'action.editLabel'));
           editBtn.type = 'button';
           editBtn.addEventListener('click', () => {
             editingLabelId = acc.id;
@@ -395,7 +445,7 @@ async function mount(ctx) {
           });
           itemActions.appendChild(editBtn);
 
-          const delBtn = createEl(doc, 'button', 'agy-acc-btn agy-acc-btn--danger', '删除');
+          const delBtn = createEl(doc, 'button', 'agy-acc-btn agy-acc-btn--danger', t(locale, 'action.delete'));
           delBtn.type = 'button';
           delBtn.addEventListener('click', () => {
             confirmingDeleteId = acc.id;
@@ -409,15 +459,15 @@ async function mount(ctx) {
 
         if (confirmingSwitchId === acc.id) {
           const box = createEl(doc, 'div', 'agy-acc-confirm');
-          box.appendChild(createEl(doc, 'div', null, `确认冷切换至 ${acc.email}？将关闭并重启客户端。`));
+          box.appendChild(createEl(doc, 'div', null, t(locale, 'confirm.switchDesc', { email: acc.email })));
           const row = createEl(doc, 'div', 'agy-acc-actions');
-          const okBtn = createEl(doc, 'button', 'agy-acc-btn agy-acc-btn--primary', '确认冷切');
+          const okBtn = createEl(doc, 'button', 'agy-acc-btn agy-acc-btn--primary', t(locale, 'action.confirmSwitch'));
           okBtn.type = 'button';
           okBtn.addEventListener('click', () => {
             confirmingSwitchId = null;
             void callAccounts('switchAccount', { accountId: acc.id, confirm: true });
           });
-          const cancelBtn = createEl(doc, 'button', 'agy-acc-btn', '取消');
+          const cancelBtn = createEl(doc, 'button', 'agy-acc-btn', t(locale, 'action.cancel'));
           cancelBtn.type = 'button';
           cancelBtn.addEventListener('click', () => {
             confirmingSwitchId = null;
@@ -431,15 +481,15 @@ async function mount(ctx) {
 
         if (confirmingDeleteId === acc.id) {
           const box = createEl(doc, 'div', 'agy-acc-confirm');
-          box.appendChild(createEl(doc, 'div', null, `确认从系统钥匙串永久删除 ${acc.email} 的快照？`));
+          box.appendChild(createEl(doc, 'div', null, t(locale, 'confirm.deleteDesc', { email: acc.email })));
           const row = createEl(doc, 'div', 'agy-acc-actions');
-          const okBtn = createEl(doc, 'button', 'agy-acc-btn agy-acc-btn--danger', '确认删除');
+          const okBtn = createEl(doc, 'button', 'agy-acc-btn agy-acc-btn--danger', t(locale, 'action.confirmDelete'));
           okBtn.type = 'button';
           okBtn.addEventListener('click', () => {
             confirmingDeleteId = null;
             void callAccounts('deleteAccount', { accountId: acc.id, confirm: true });
           });
-          const cancelBtn = createEl(doc, 'button', 'agy-acc-btn', '取消');
+          const cancelBtn = createEl(doc, 'button', 'agy-acc-btn', t(locale, 'action.cancel'));
           cancelBtn.type = 'button';
           cancelBtn.addEventListener('click', () => {
             confirmingDeleteId = null;
@@ -462,7 +512,7 @@ async function mount(ctx) {
   popoverHandle = ctx.topbar.registerPopover({
     id: 'accounts-popover',
     anchorId: 'accounts-badge',
-    title: '多账号冷切换 (Keychain Vault)',
+    title: t(resolveActiveLocale(), 'plugin.name'),
     render(bodyNode) {
       popBodyEl = bodyNode;
       renderBody();
@@ -506,6 +556,24 @@ async function mount(ctx) {
     void callAccounts('getState', null, { silent: false });
   }
 
+  const applyLocaleValue = (val) => {
+    if (disposed) return;
+    const next = extractLocaleFromState(val);
+    if (!next || next === cachedHostLocale) return;
+    cachedHostLocale = next;
+    try {
+      popoverHandle?.setTitle?.(t(resolveActiveLocale(), 'plugin.name'));
+    } catch {}
+    syncUnit();
+    renderBody();
+  };
+  if (typeof ctx.state?.get === 'function') {
+    try {
+      Promise.resolve(ctx.state.get('state:host.locale@1')).then(applyLocaleValue).catch(() => {});
+    } catch {}
+  }
+  const stopLocale = ctx.state?.subscribe?.('state:host.locale@1', applyLocaleValue);
+
   const stopState = ctx.state?.subscribe?.('state:accounts.vault@1', (nextState) => {
     if (nextState && typeof nextState === 'object') {
       vaultState = nextState;
@@ -521,6 +589,7 @@ async function mount(ctx) {
 
   disposers.push(
     () => { disposed = true; },
+    stopLocale,
     stopState,
     stopSettings,
     stopStyles,

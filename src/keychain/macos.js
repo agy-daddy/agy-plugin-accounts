@@ -72,10 +72,21 @@ function extractEmbeddedIdentity(rawSecret) {
     return { email: null, sub: null };
   }
   const trimmed = rawSecret.trim();
+  const GO_KEYRING_B64_PREFIX = 'go-keyring-base64:';
+  let candidate = trimmed;
+  if (candidate.startsWith(GO_KEYRING_B64_PREFIX)) {
+    const encoded = candidate.slice(GO_KEYRING_B64_PREFIX.length).trim();
+    if (!encoded) return { email: null, sub: null };
+    try {
+      candidate = Buffer.from(encoded, 'base64').toString('utf8').trim();
+    } catch {
+      return { email: null, sub: null };
+    }
+  }
   const normalizeEmail = (v) => (typeof v === 'string' && v.includes('@') ? v.trim().toLowerCase() : null);
 
   try {
-    const parsed = JSON.parse(trimmed);
+    const parsed = JSON.parse(candidate);
     if (parsed && typeof parsed === 'object') {
       const directEmail =
         normalizeEmail(parsed.email) ||
@@ -95,7 +106,7 @@ function extractEmbeddedIdentity(rawSecret) {
     // Not JSON; try JWT directly
   }
 
-  const jwtClaims = decodeJwtPayload(trimmed);
+  const jwtClaims = decodeJwtPayload(candidate);
   if (jwtClaims) {
     return {
       email: normalizeEmail(jwtClaims.email),
