@@ -150,6 +150,7 @@ test('all backend error codes and diagnostic codes render cleanly in both zh-CN 
     ['KEYCHAIN_CLEAR_FAILED', {}],
     ['KEYCHAIN_SWAP_FAILED', {}],
     ['RELAUNCH_FAILED', {}],
+    ['OFFICIAL_SLOT_MISSING', {}],
     ['BRIDGE_UNAVAILABLE', {}]
   ];
 
@@ -197,8 +198,9 @@ test('renderer dynamically switches badge, popover title, body, and ACTIVE_CLI_P
   const stateSubs = new Map();
   let unitLabel = '';
   let popoverTitle = '';
-  let popBody = null;
-  let renderFn = null;
+  let popoverRegisterCount = 0;
+  let popoverDisposeCount = 0;
+  let popBody = doc.createElement('div');
 
   const mockState = {
     supported: true,
@@ -219,7 +221,8 @@ test('renderer dynamically switches badge, popover title, body, and ACTIVE_CLI_P
     styles: { inject: () => () => {} },
     settings: { get: () => ({ showTopbarBadge: true }), onChange: () => () => {} },
     state: {
-      get: (k) => stateMap.get(k),
+      // Simulate isolated-runtime async Promise return from ctx.state.get
+      get: (k) => Promise.resolve(stateMap.get(k)),
       subscribe: (k, fn) => {
         if (!stateSubs.has(k)) stateSubs.set(k, new Set());
         stateSubs.get(k).add(fn);
@@ -234,15 +237,17 @@ test('renderer dynamically switches badge, popover title, body, and ACTIVE_CLI_P
       updateUnit: async (_id, patch) => {
         if (patch.label !== undefined) unitLabel = patch.label;
       },
+      // Real host contract: registerPopover returns only { toggle, dispose } (no setTitle)
       registerPopover: (def) => {
+        popoverRegisterCount += 1;
         popoverTitle = def.title;
-        renderFn = def.render;
+        popBody = doc.createElement('div');
+        def.render(popBody);
         return {
-          setTitle(nextTitle) {
-            popoverTitle = nextTitle;
-          },
           toggle() {},
-          dispose() {}
+          dispose() {
+            popoverDisposeCount += 1;
+          }
         };
       }
     },
@@ -265,11 +270,10 @@ test('renderer dynamically switches badge, popover title, body, and ACTIVE_CLI_P
 
   try {
     await renderer.mount(ctx);
-    popBody = doc.createElement('div');
-    renderFn(popBody);
     await new Promise((r) => setTimeout(r, 20));
 
     // Initial zh-CN state
+    assert.equal(popoverRegisterCount, 1);
     assert.equal(popoverTitle, LOCALE_ZH_CN['plugin.name']);
     assert.equal(unitLabel, 'Alice');
     assert.match(popBody.innerText, /保存当前账号/);
@@ -287,13 +291,15 @@ test('renderer dynamically switches badge, popover title, body, and ACTIVE_CLI_P
     assert.match(popBody.innerText, /检测到 1 个正在运行的 agy CLI 进程/);
     assert.equal(popBody.innerText.includes('Detected 1 running agy CLI process'), false);
 
-    // Switch host locale to en via state:host.locale@1
+    // Switch host locale to en via state:host.locale@1 (disposes and re-registers popover)
     stateMap.set('state:host.locale@1', { locale: 'en' });
     for (const fn of stateSubs.get('state:host.locale@1') || []) {
       fn({ locale: 'en' });
     }
     await new Promise((r) => setTimeout(r, 10));
 
+    assert.equal(popoverDisposeCount, 1);
+    assert.equal(popoverRegisterCount, 2);
     assert.equal(popoverTitle, LOCALE_EN['plugin.name']);
     assert.match(popBody.innerText, /Save Current/);
     assert.match(popBody.innerText, /Add New Account/);

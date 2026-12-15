@@ -78,11 +78,20 @@ async function mount(ctx) {
   let stopUnit = null;
   let popoverHandle = null;
   let cachedHostLocale = '';
+  let initialStateFetched = false;
+
+  try {
+    const initialLocaleRaw = await Promise.resolve(ctx.state?.get?.('state:host.locale@1'));
+    const initialLocale = extractLocaleFromState(initialLocaleRaw);
+    if (initialLocale) {
+      cachedHostLocale = initialLocale;
+    }
+  } catch {
+    // Fallback to ctx/document/zh-CN below
+  }
 
   function resolveActiveLocale() {
     if (cachedHostLocale) return cachedHostLocale;
-    const fromState = extractLocaleFromState(ctx.state?.get?.('state:host.locale@1'));
-    if (fromState) return fromState;
     const ctxAny = /** @type {any} */ (ctx);
     if (ctxAny.locale) return normalizeLocale(ctxAny.locale) || 'en';
     if (ctxAny.i18n?.locale) return normalizeLocale(ctxAny.i18n.locale) || 'en';
@@ -154,9 +163,9 @@ async function mount(ctx) {
       if (disposed) return { ok: false, error: 'Plugin disposed' };
       const msg = err?.message || String(err);
       if (!silent) {
-        feedback = { kind: 'error', text: msg };
+        feedback = { kind: 'error', key: 'error.UNKNOWN' };
       }
-      return { ok: false, error: msg };
+      return { ok: false, code: 'UNKNOWN', error: msg };
     } finally {
       pendingAction = null;
       if (!disposed) renderBody();
@@ -509,18 +518,23 @@ async function mount(ctx) {
     bodyNode.appendChild(root);
   }
 
-  popoverHandle = ctx.topbar.registerPopover({
-    id: 'accounts-popover',
-    anchorId: 'accounts-badge',
-    title: t(resolveActiveLocale(), 'plugin.name'),
-    render(bodyNode) {
-      popBodyEl = bodyNode;
-      renderBody();
-      if (typeof ctx.bridge?.post === 'function' && !pendingAction) {
-        void callAccounts('getState');
+  function registerAccountsPopover() {
+    return ctx.topbar.registerPopover({
+      id: 'accounts-popover',
+      anchorId: 'accounts-badge',
+      title: t(resolveActiveLocale(), 'plugin.name'),
+      render(bodyNode) {
+        popBodyEl = bodyNode;
+        renderBody();
+        if (!initialStateFetched && typeof ctx.bridge?.post === 'function' && !pendingAction) {
+          initialStateFetched = true;
+          void callAccounts('getState');
+        }
       }
-    }
-  });
+    });
+  }
+
+  popoverHandle = registerAccountsPopover();
 
   function syncUnit() {
     if (!settings.showTopbarBadge) {
@@ -562,16 +576,12 @@ async function mount(ctx) {
     if (!next || next === cachedHostLocale) return;
     cachedHostLocale = next;
     try {
-      popoverHandle?.setTitle?.(t(resolveActiveLocale(), 'plugin.name'));
+      popoverHandle?.dispose?.();
     } catch {}
+    popoverHandle = registerAccountsPopover();
     syncUnit();
     renderBody();
   };
-  if (typeof ctx.state?.get === 'function') {
-    try {
-      Promise.resolve(ctx.state.get('state:host.locale@1')).then(applyLocaleValue).catch(() => {});
-    } catch {}
-  }
   const stopLocale = ctx.state?.subscribe?.('state:host.locale@1', applyLocaleValue);
 
   const stopState = ctx.state?.subscribe?.('state:accounts.vault@1', (nextState) => {

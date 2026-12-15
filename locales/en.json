@@ -63,6 +63,7 @@
   "error.KEYCHAIN_CLEAR_FAILED": "Failed to clear official keychain slot for new sign-in.",
   "error.KEYCHAIN_SWAP_FAILED": "Failed to restore target account from Vault keychain.",
   "error.RELAUNCH_FAILED": "Failed to relaunch Antigravity after cold switch.",
+  "error.OFFICIAL_SLOT_MISSING": "Official keychain credential slot (gemini / antigravity) was not found.",
   "error.BRIDGE_UNAVAILABLE": "Host Bridge channel is unavailable.",
   "error.UNKNOWN_ACTION": "Unknown account action: {method}",
   "error.PLUGIN_DISPOSED": "Plugin disposed",
