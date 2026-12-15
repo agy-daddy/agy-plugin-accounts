@@ -14,7 +14,7 @@ const {
   formatErrorCode,
   formatDiagnostic
 } = require('../src/i18n');
-const renderer = require('../src/renderer');
+const { buildTrayMenuDef } = require('../src/tray-menu');
 
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
 const HAS_CJK_RE = /[\u4e00-\u9fff]/;
@@ -187,144 +187,34 @@ test('all backend error codes and diagnostic codes render cleanly in both zh-CN 
   }
 });
 
-test('renderer dynamically switches badge, popover title, body, and ACTIVE_CLI_PROCESS banner via state:host.locale@1', async () => {
-  const doc = createFakeDom();
-  const prevDoc = globalThis.document;
-  globalThis.document = doc;
-
-  const stateMap = new Map([
-    ['state:host.locale@1', { locale: 'zh-CN' }]
-  ]);
-  const stateSubs = new Map();
-  let unitLabel = '';
-  let popoverTitle = '';
-  let popoverRegisterCount = 0;
-  let popoverDisposeCount = 0;
-  let popBody = doc.createElement('div');
-
+test('tray menu dynamically renders zh-CN and en labels without CJK leaks', () => {
   const mockState = {
-    supported: true,
-    platform: 'darwin',
-    isRemoteSsh: false,
-    activeSession: { authenticated: true, email: 'alice@example.com', tier: 'PRO' },
-    sessionDiagnostic: null,
-    accounts: [
-      { id: 'acc_1', slotId: 'slot_1', email: 'alice@example.com', label: 'Alice', vaultExists: true, isActive: true },
-      { id: 'acc_2', slotId: 'slot_2', email: 'bob@example.com', label: 'Bob', vaultExists: true, isActive: false }
-    ],
-    activeAccountId: 'acc_1',
-    activeCliCount: 1,
-    lastSwitchResult: null
+    cli: {
+      activeSession: { authenticated: true, email: 'alice@example.com' },
+      accounts: [
+        { id: 'acc_1', slotId: 'slot_1', email: 'alice@example.com', label: 'Alice', vaultExists: true, isActive: true }
+      ]
+    },
+    gui: {
+      activeSession: { authenticated: true, email: 'bob@example.com' },
+      accounts: [
+        { id: 'gui_1', slotId: 'slot_2', email: 'bob@example.com', label: 'Bob', vaultExists: true, isActive: true }
+      ]
+    },
+    addingAccount: false
   };
 
-  const ctx = {
-    styles: { inject: () => () => {} },
-    settings: { get: () => ({ showTopbarBadge: true }), onChange: () => () => {} },
-    state: {
-      // Simulate isolated-runtime async Promise return from ctx.state.get
-      get: (k) => Promise.resolve(stateMap.get(k)),
-      subscribe: (k, fn) => {
-        if (!stateSubs.has(k)) stateSubs.set(k, new Set());
-        stateSubs.get(k).add(fn);
-        return () => stateSubs.get(k)?.delete(fn);
-      }
-    },
-    topbar: {
-      registerUnit: (def) => {
-        unitLabel = def.label;
-        return () => {};
-      },
-      updateUnit: async (_id, patch) => {
-        if (patch.label !== undefined) unitLabel = patch.label;
-      },
-      // Real host contract: registerPopover returns only { toggle, dispose } (no setTitle)
-      registerPopover: (def) => {
-        popoverRegisterCount += 1;
-        popoverTitle = def.title;
-        popBody = doc.createElement('div');
-        def.render(popBody);
-        return {
-          toggle() {},
-          dispose() {
-            popoverDisposeCount += 1;
-          }
-        };
-      }
-    },
-    bridge: {
-      post: async (route) => {
-        if (route === '/state') return mockState;
-        if (route === '/switch-account') {
-          return {
-            ok: false,
-            code: 'ACTIVE_CLI_PROCESS',
-            count: 1,
-            pids: [9999],
-            error: 'Detected 1 running agy CLI process(es). Stop them before cold switching.'
-          };
-        }
-        return { ok: true };
-      }
-    }
-  };
+  const zhDef = buildTrayMenuDef(mockState, {}, { locale: 'zh-CN' });
+  assert.equal(zhDef.label, LOCALE_ZH_CN['tray.root']);
+  assert.match(zhDef.submenu[0].label, /CLI 当前: alice@example\.com/);
+  assert.match(zhDef.submenu[1].label, /GUI 当前: bob@example\.com/);
+  assert.match(zhDef.submenu[3].label, /CLI 账号列表 \(1\)/);
+  assert.match(zhDef.submenu[4].label, /GUI 账号列表 \(1\)/);
 
-  try {
-    await renderer.mount(ctx);
-    await new Promise((r) => setTimeout(r, 20));
-
-    // Initial zh-CN state
-    assert.equal(popoverRegisterCount, 1);
-    assert.equal(popoverTitle, LOCALE_ZH_CN['plugin.name']);
-    assert.equal(unitLabel, 'Alice');
-    assert.match(popBody.innerText, /保存当前账号/);
-    assert.match(popBody.innerText, /添加新账号/);
-
-    // Trigger ACTIVE_CLI_PROCESS error in zh-CN: must NOT expose raw English "Detected 1 running"
-    const switchBtn = popBody.findAll((n) => n.tagName === 'BUTTON' && n.textContent === '切换')[0];
-    assert.ok(switchBtn);
-    switchBtn.click();
-    const confirmBtn = popBody.findAll((n) => n.tagName === 'BUTTON' && n.textContent === '确认冷切换')[0];
-    assert.ok(confirmBtn);
-    confirmBtn.click();
-    await new Promise((r) => setTimeout(r, 20));
-
-    assert.match(popBody.innerText, /检测到 1 个正在运行的 agy CLI 进程/);
-    assert.equal(popBody.innerText.includes('Detected 1 running agy CLI process'), false);
-
-    // Switch host locale to en via state:host.locale@1 (disposes and re-registers popover)
-    stateMap.set('state:host.locale@1', { locale: 'en' });
-    for (const fn of stateSubs.get('state:host.locale@1') || []) {
-      fn({ locale: 'en' });
-    }
-    await new Promise((r) => setTimeout(r, 10));
-
-    assert.equal(popoverDisposeCount, 1);
-    assert.equal(popoverRegisterCount, 2);
-    assert.equal(popoverTitle, LOCALE_EN['plugin.name']);
-    assert.match(popBody.innerText, /Save Current/);
-    assert.match(popBody.innerText, /Add New Account/);
-    assert.match(popBody.innerText, /Detected 1 running agy CLI process/);
-    assert.equal(HAS_CJK_RE.test(popBody.innerText), false, `English mode leaked CJK text: ${popBody.innerText}`);
-
-    // Switch to unauthenticated state in English and check badge
-    mockState.activeSession = { authenticated: false, email: null, tier: null };
-    for (const fn of stateSubs.get('state:accounts.vault@1') || []) {
-      fn(mockState);
-    }
-    assert.equal(unitLabel, 'Signed Out (2)');
-    assert.equal(HAS_CJK_RE.test(unitLabel), false);
-    assert.equal(HAS_CJK_RE.test(popBody.innerText), false, `English signed-out mode leaked CJK: ${popBody.innerText}`);
-
-    // Switch back to zh-CN
-    stateMap.set('state:host.locale@1', { locale: 'zh-CN' });
-    for (const fn of stateSubs.get('state:host.locale@1') || []) {
-      fn({ locale: 'zh-CN' });
-    }
-    assert.equal(popoverTitle, LOCALE_ZH_CN['plugin.name']);
-    assert.equal(unitLabel, '未登录 (2)');
-    assert.match(popBody.innerText, /当前未登录/);
-  } finally {
-    renderer.dispose();
-    globalThis.document = prevDoc;
+  const enDef = buildTrayMenuDef(mockState, {}, { locale: 'en' });
+  assert.equal(enDef.label, LOCALE_EN['tray.root']);
+  const collectLabels = (node) => [node.label, ...(node.submenu || []).flatMap(collectLabels)].filter(Boolean);
+  for (const lbl of collectLabels(enDef)) {
+    assert.equal(HAS_CJK_RE.test(lbl), false, `English tray label leaked CJK: ${lbl}`);
   }
 });

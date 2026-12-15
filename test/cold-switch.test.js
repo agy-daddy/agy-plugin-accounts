@@ -129,12 +129,12 @@ test('accountSwitcher guards zero plaintext on disk, CLI process, identity misma
     assert.equal(cliBlocked.ok, false);
     assert.equal(cliBlocked.code, 'ACTIVE_CLI_PROCESS');
 
-    // Clear CLI proc, switchAccount succeeds and spawns cold-switch helper
+    // Clear CLI proc, switchAccount (CLI pool) restores official slot directly without spawning cold-switch helper
     procs = [];
     const switchRes = await switcher.switchAccount({ accountId: saveRes.account.id, confirm: true });
     assert.equal(switchRes.ok, true);
-    assert.equal(spawnedJobs.length, 1);
-    assert.equal(spawnedJobs[0].mode, 'switch');
+    assert.equal(switchRes.mode, 'cli-switch');
+    assert.equal(spawnedJobs.length, 0);
     assert.ok(kc._map.has(`vault/${saveRes.account.slotId}`));
 
     // SSH guard

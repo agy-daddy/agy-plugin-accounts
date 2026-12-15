@@ -5,6 +5,11 @@ const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
 const { createKeychainAdapter } = require('./keychain');
+const {
+  getDefaultStateDbPath,
+  writeGuiSnapshotToDb,
+  clearGuiAuthInDb
+} = require('./gui-state-store');
 
 const STRIP_ENV_PREFIXES = ['NODE_', 'ELECTRON_', 'DYLD_', 'LD_'];
 const STRIP_ENV_EXACT = new Set([
@@ -260,28 +265,32 @@ async function runColdSwitch(job, deps = {}) {
   }
 
   // 1. Wait for Antigravity processes to reach zero
-  const stopRes = await stopAndWaitForZeroProcesses({
-    listProcesses: deps.listProcesses,
-    killProcess: deps.killProcess,
-    sleep: deps.sleep,
-    timeoutMs: job.timeoutMs || 15000,
-    pollMs: deps.pollMs || 250
-  });
-  steps.push({ step: 'stop-processes', ok: stopRes.ok, signaledCount: stopRes.signaledPids.length });
-  if (!stopRes.ok) {
-    const out = {
-      ok: false,
-      code: stopRes.code,
-      remainingCount: stopRes.remainingCount,
-      mode: job.mode,
-      fromAccountId: job.fromAccountId || null,
-      toAccountId: job.toAccountId || null,
-      error: stopRes.error,
-      steps,
-      finishedAt: new Date().toISOString()
-    };
-    writeResult(out);
-    return out;
+  if (!job.skipStop) {
+    const stopRes = await stopAndWaitForZeroProcesses({
+      listProcesses: deps.listProcesses,
+      killProcess: deps.killProcess,
+      sleep: deps.sleep,
+      timeoutMs: job.timeoutMs || 15000,
+      pollMs: deps.pollMs || 250
+    });
+    steps.push({ step: 'stop-processes', ok: stopRes.ok, signaledCount: stopRes.signaledPids.length });
+    if (!stopRes.ok) {
+      const out = {
+        ok: false,
+        code: stopRes.code,
+        remainingCount: stopRes.remainingCount,
+        mode: job.mode,
+        fromAccountId: job.fromAccountId || null,
+        toAccountId: job.toAccountId || null,
+        error: stopRes.error,
+        steps,
+        finishedAt: new Date().toISOString()
+      };
+      writeResult(out);
+      return out;
+    }
+  } else {
+    steps.push({ step: 'stop-processes', ok: true, skipped: true, signaledCount: 0 });
   }
 
   // 2. Clean locks and account residues, preserve installation_id and conversations
@@ -302,9 +311,84 @@ async function runColdSwitch(job, deps = {}) {
     preservedCount: fsRes.preserved.length
   });
 
-  // 3. Atomic keychain swap
+  // 3. Atomic credential swap (CLI keychain or GUI state.vscdb)
   let rolledBack = false;
-  if (job.mode === 'add-new') {
+  if (job.mode === 'gui-add-new') {
+    const dbPath = job.dbPath || getDefaultStateDbPath(job.homeDir);
+    const clearRes = clearGuiAuthInDb(dbPath, {
+      fs: fsMod,
+      preserveOnboarding: job.preserveOnboarding !== false,
+      runSqlite: deps.runSqlite
+    });
+    steps.push({ step: 'clear-gui-auth', ok: clearRes.ok });
+    if (!clearRes.ok) {
+      const out = {
+        ok: false,
+        code: clearRes.code || 'GUI_CLEAR_FAILED',
+        mode: job.mode,
+        error: clearRes.error || 'Failed to clear GUI auth state for new login',
+        steps,
+        finishedAt: new Date().toISOString()
+      };
+      writeResult(out);
+      return out;
+    }
+  } else if (job.mode === 'gui-switch') {
+    const dbPath = job.dbPath || getDefaultStateDbPath(job.homeDir);
+    const readRes = await keychain.readGuiVaultSlot({ slotId: job.toSlotId });
+    let snapshot = null;
+    if (readRes.ok) {
+      try {
+        snapshot = JSON.parse(readRes.secret);
+      } catch {
+        snapshot = null;
+      }
+    }
+    const writeRes = readRes.ok && snapshot
+      ? writeGuiSnapshotToDb(dbPath, snapshot, {
+          fs: fsMod,
+          preserveOnboarding: job.preserveOnboarding !== false,
+          runSqlite: deps.runSqlite
+        })
+      : {
+          ok: false,
+          code: readRes.ok ? 'INVALID_GUI_SNAPSHOT' : (readRes.code || 'KEYCHAIN_ITEM_NOT_FOUND'),
+          error: readRes.ok ? 'Invalid GUI snapshot JSON in keychain' : (readRes.error || 'Failed to read GUI snapshot')
+        };
+    steps.push({ step: 'swap-gui-db', ok: writeRes.ok });
+    if (!writeRes.ok) {
+      if (job.fromSlotId) {
+        const prevRead = await keychain.readGuiVaultSlot({ slotId: job.fromSlotId }).catch(() => ({ ok: false }));
+        if (prevRead?.ok) {
+          try {
+            const prevSnap = JSON.parse(prevRead.secret);
+            const rbRes = writeGuiSnapshotToDb(dbPath, prevSnap, {
+              fs: fsMod,
+              preserveOnboarding: job.preserveOnboarding !== false,
+              runSqlite: deps.runSqlite
+            });
+            rolledBack = Boolean(rbRes?.ok);
+          } catch {
+            rolledBack = false;
+          }
+          steps.push({ step: 'rollback-gui-db', ok: rolledBack });
+        }
+      }
+      const out = {
+        ok: false,
+        code: writeRes.code || 'GUI_SWAP_FAILED',
+        mode: job.mode,
+        fromAccountId: job.fromAccountId || null,
+        toAccountId: job.toAccountId || null,
+        rolledBack,
+        error: writeRes.error || 'Failed to restore target GUI account into state.vscdb',
+        steps,
+        finishedAt: new Date().toISOString()
+      };
+      writeResult(out);
+      return out;
+    }
+  } else if (job.mode === 'add-new') {
     const delRes = await keychain.deleteOfficialSlot();
     steps.push({ step: 'clear-official-slot', ok: delRes.ok });
     if (!delRes.ok) {
@@ -344,19 +428,24 @@ async function runColdSwitch(job, deps = {}) {
     }
   }
 
-  // 4. Cold relaunch with clean environment
-  const cleanEnv = buildCleanLaunchEnv(deps.env || process.env);
+  // 4. Cold relaunch with clean environment (unless skipped for offline GUI switch)
   let relaunchRes;
-  try {
-    relaunchRes = await relaunch({
-      launcherCommand: job.launcherCommand,
-      appPath: job.appPath,
-      cleanEnv
-    });
-    steps.push({ step: 'relaunch', ok: Boolean(relaunchRes?.ok), method: relaunchRes?.method || 'unknown' });
-  } catch (err) {
-    relaunchRes = { ok: false, error: err?.message || String(err) };
-    steps.push({ step: 'relaunch', ok: false, error: relaunchRes.error });
+  if (job.skipRelaunch) {
+    relaunchRes = { ok: true, method: 'skipped' };
+    steps.push({ step: 'relaunch', ok: true, skipped: true, method: 'skipped' });
+  } else {
+    const cleanEnv = buildCleanLaunchEnv(deps.env || process.env);
+    try {
+      relaunchRes = await relaunch({
+        launcherCommand: job.launcherCommand,
+        appPath: job.appPath,
+        cleanEnv
+      });
+      steps.push({ step: 'relaunch', ok: Boolean(relaunchRes?.ok), method: relaunchRes?.method || 'unknown' });
+    } catch (err) {
+      relaunchRes = { ok: false, error: err?.message || String(err) };
+      steps.push({ step: 'relaunch', ok: false, error: relaunchRes.error });
+    }
   }
 
   const out = {
