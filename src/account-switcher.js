@@ -76,6 +76,7 @@ function createAccountSwitcher(options = {}) {
   const homeDir = options.homeDir || os.homedir();
   const isolatedLoginRunner = options.isolatedLoginRunner || createIsolatedAgyLoginRunner(options.isolatedLoginOptions || {});
   const onStateChange = typeof options.onStateChange === 'function' ? options.onStateChange : null;
+  let currentAddToken = null;
 
   function readMeta() {
     const res = storage.readJson(VAULT_META_FILE, {
@@ -415,6 +416,21 @@ function createAccountSwitcher(options = {}) {
     };
   }
 
+  async function probeOfficialSnapshot() {
+    const probe = await keychain.probeOfficialSlot();
+    const exists = Boolean(probe?.exists);
+    let email = null;
+    let sub = null;
+    if (exists && typeof keychain.probeOfficialIdentity === 'function') {
+      const idRes = await keychain.probeOfficialIdentity();
+      if (idRes?.ok !== false) {
+        email = normalizeEmail(idRes?.email);
+        sub = typeof idRes?.sub === 'string' && idRes.sub.trim() ? idRes.sub.trim() : null;
+      }
+    }
+    return { exists, email, sub };
+  }
+
   async function addNewAccount(opts = {}) {
     if (!keychain.supported) {
       return {
@@ -433,68 +449,130 @@ function createAccountSwitcher(options = {}) {
       };
     }
 
-    const loginPromise = isolatedLoginRunner.run({ timeoutMs: opts.timeoutMs });
-    if (onStateChange) {
-      void Promise.resolve().then(() => onStateChange());
-    }
-    const loginRes = await loginPromise;
-    if (!loginRes.ok) {
-      return loginRes;
+    const beforeSnapshot = await probeOfficialSnapshot();
+    const addToken = !currentAddToken ? { cancelled: false } : null;
+    if (addToken) {
+      currentAddToken = addToken;
     }
 
-    const resolvedEmail = normalizeEmail(loginRes.identity?.email);
-    if (!resolvedEmail) {
-      return {
-        ok: false,
-        code: 'IDENTITY_UNKNOWN',
-        error: 'Unable to determine account email from isolated login credential.'
+    try {
+      const loginPromise = isolatedLoginRunner.run({ timeoutMs: opts.timeoutMs });
+      if (onStateChange) {
+        void Promise.resolve().then(() => onStateChange());
+      }
+      const loginRes = await loginPromise;
+
+      const afterSnapshot = await probeOfficialSnapshot();
+      const emailDrifted = Boolean(
+        beforeSnapshot.email && afterSnapshot.email && beforeSnapshot.email !== afterSnapshot.email
+      );
+      const subDrifted = Boolean(
+        beforeSnapshot.sub && afterSnapshot.sub && beforeSnapshot.sub !== afterSnapshot.sub
+      );
+      const officialDrifted =
+        (!beforeSnapshot.exists && afterSnapshot.exists) ||
+        (beforeSnapshot.exists && !afterSnapshot.exists) ||
+        (beforeSnapshot.exists && afterSnapshot.exists && (emailDrifted || subDrifted));
+
+      if (officialDrifted) {
+        return {
+          ok: false,
+          code: 'OFFICIAL_SLOT_DRIFT_DETECTED',
+          beforeExists: beforeSnapshot.exists,
+          afterExists: afterSnapshot.exists,
+          beforeEmail: beforeSnapshot.email,
+          afterEmail: afterSnapshot.email,
+          causeCode: loginRes.ok ? null : (loginRes.code || null),
+          error: 'Official keychain slot changed during isolated agy login; aborted to prevent credential inconsistency.'
+        };
+      }
+
+      if (!loginRes.ok) {
+        return loginRes;
+      }
+      if (addToken?.cancelled) {
+        return {
+          ok: false,
+          code: 'ADD_ACCOUNT_CANCELLED',
+          error: 'Add-account authentication was cancelled.'
+        };
+      }
+
+      const resolvedEmail = normalizeEmail(loginRes.identity?.email);
+      if (!resolvedEmail) {
+        return {
+          ok: false,
+          code: 'IDENTITY_UNKNOWN',
+          error: 'Unable to determine account email from isolated login credential.'
+        };
+      }
+
+      const meta = readMeta();
+      const existingIdx = meta.accounts.findIndex((a) => normalizeEmail(a.email) === resolvedEmail);
+      const slotId = existingIdx >= 0 ? meta.accounts[existingIdx].slotId : makeSlotId(resolvedEmail);
+      const existing = existingIdx >= 0 ? meta.accounts[existingIdx] : null;
+      const label = (typeof opts.label === 'string' && opts.label.trim()) || existing?.label || resolvedEmail;
+
+      if (addToken?.cancelled) {
+        return {
+          ok: false,
+          code: 'ADD_ACCOUNT_CANCELLED',
+          error: 'Add-account authentication was cancelled.'
+        };
+      }
+
+      const writeRes = await keychain.writeVaultSlot({
+        slotId,
+        secret: loginRes.secret,
+        label
+      });
+      if (!writeRes.ok) {
+        return writeRes;
+      }
+
+      const now = new Date().toISOString();
+      const record = {
+        id: existing ? existing.id : `acc_${crypto.randomBytes(6).toString('hex')}`,
+        slotId,
+        email: resolvedEmail,
+        label,
+        tier: existing?.tier || 'standard',
+        savedAt: now,
+        lastSwitchedAt: existing?.lastSwitchedAt || null
       };
+
+      if (existingIdx >= 0) {
+        meta.accounts[existingIdx] = record;
+      } else {
+        meta.accounts.push(record);
+      }
+      // Preserve activeAccountId and never touch official ("gemini", "antigravity") slot
+      writeMeta(meta);
+
+      return {
+        ok: true,
+        mode: 'add-new',
+        account: record,
+        updated: existingIdx >= 0
+      };
+    } finally {
+      if (addToken && currentAddToken === addToken) {
+        currentAddToken = null;
+      }
     }
-
-    const meta = readMeta();
-    const existingIdx = meta.accounts.findIndex((a) => normalizeEmail(a.email) === resolvedEmail);
-    const slotId = existingIdx >= 0 ? meta.accounts[existingIdx].slotId : makeSlotId(resolvedEmail);
-    const existing = existingIdx >= 0 ? meta.accounts[existingIdx] : null;
-    const label = (typeof opts.label === 'string' && opts.label.trim()) || existing?.label || resolvedEmail;
-
-    const writeRes = await keychain.writeVaultSlot({
-      slotId,
-      secret: loginRes.secret,
-      label
-    });
-    if (!writeRes.ok) {
-      return writeRes;
-    }
-
-    const now = new Date().toISOString();
-    const record = {
-      id: existing ? existing.id : `acc_${crypto.randomBytes(6).toString('hex')}`,
-      slotId,
-      email: resolvedEmail,
-      label,
-      tier: existing?.tier || 'standard',
-      savedAt: now,
-      lastSwitchedAt: existing?.lastSwitchedAt || null
-    };
-
-    if (existingIdx >= 0) {
-      meta.accounts[existingIdx] = record;
-    } else {
-      meta.accounts.push(record);
-    }
-    // Preserve activeAccountId and never touch official ("gemini", "antigravity") slot
-    writeMeta(meta);
-
-    return {
-      ok: true,
-      mode: 'add-new',
-      account: record,
-      updated: existingIdx >= 0
-    };
   }
 
   function cancelAddAccount() {
-    return isolatedLoginRunner.cancel();
+    const res = isolatedLoginRunner.cancel();
+    if (currentAddToken) {
+      if (res?.ok) {
+        currentAddToken.cancelled = true;
+      } else if (res?.code === 'NO_ACTIVE_ADD_ACCOUNT') {
+        currentAddToken.cancelled = true;
+        return { ok: true, code: 'ADD_ACCOUNT_CANCELLED' };
+      }
+    }
+    return res;
   }
 
   return {

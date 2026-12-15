@@ -75,6 +75,7 @@
   "error.ADD_ACCOUNT_TIMEOUT": "Isolated sign-in timed out; temporary directory has been cleaned up.",
   "error.ISOLATED_LOGIN_FAILED": "Isolated agy login failed (exit code {exitCode}).",
   "error.ISOLATED_CREDENTIAL_MISSING": "Isolated sign-in completed, but no valid credential with an email was found.",
+  "error.OFFICIAL_SLOT_DRIFT_DETECTED": "Official keychain slot changed during isolated sign-in; aborted Vault write to prevent account state mismatch.",
   "error.NO_ACTIVE_ADD_ACCOUNT": "No add-account flow is currently in progress.",
   "error.BRIDGE_UNAVAILABLE": "Host Bridge channel is unavailable.",
   "error.UNKNOWN_ACTION": "Unknown account action: {method}",

@@ -304,7 +304,9 @@ function createIsolatedAgyLoginRunner(options = {}) {
       return { ok: false, code: 'NO_ACTIVE_ADD_ACCOUNT', error: 'No add-account login is currently in progress.' };
     }
     activeRun.cancelled = true;
-    activeRun.killTimer = terminateChild(activeRun.child);
+    if (!activeRun.exited && activeRun.child && !activeRun.killTimer) {
+      activeRun.killTimer = terminateChild(activeRun.child);
+    }
     return { ok: true, code: 'ADD_ACCOUNT_CANCELLED' };
   }
 
@@ -329,6 +331,8 @@ function createIsolatedAgyLoginRunner(options = {}) {
     }
 
     const isolatedHome = fsMod.mkdtempSync(path.join(tmpDir, 'agy-login-iso-'));
+    const runState = { child: null, cancelled: false, timedOut: false, exited: false, killTimer: null };
+    activeRun = runState;
     let timer = null;
     try {
       fsMod.chmodSync(isolatedHome, 0o700);
@@ -344,13 +348,14 @@ function createIsolatedAgyLoginRunner(options = {}) {
         const finish = (outcome) => {
           if (settled) return;
           settled = true;
+          runState.exited = true;
           if (timer) {
             clearTimeout(timer);
             timer = null;
           }
-          if (activeRun?.killTimer) {
-            clearTimeout(activeRun.killTimer);
-            activeRun.killTimer = null;
+          if (runState.killTimer) {
+            clearTimeout(runState.killTimer);
+            runState.killTimer = null;
           }
           resolve(outcome);
         };
@@ -367,16 +372,18 @@ function createIsolatedAgyLoginRunner(options = {}) {
           return;
         }
 
-        activeRun = { child, cancelled: false, timedOut: false, killTimer: null };
+        runState.child = child;
 
         // Drain stdout/stderr without retaining or logging any potential token strings
         child.stdout?.on('data', () => {});
         child.stderr?.on('data', () => {});
 
         timer = setTimeout(() => {
-          if (activeRun) {
-            activeRun.timedOut = true;
-            activeRun.killTimer = terminateChild(child);
+          if (!runState.exited) {
+            runState.timedOut = true;
+            if (!runState.killTimer) {
+              runState.killTimer = terminateChild(child);
+            }
           }
         }, timeoutMs);
 
@@ -389,11 +396,11 @@ function createIsolatedAgyLoginRunner(options = {}) {
         });
 
         child.on('close', (code) => {
-          if (activeRun?.cancelled) {
+          if (runState.cancelled) {
             finish({ ok: false, code: 'ADD_ACCOUNT_CANCELLED' });
             return;
           }
-          if (activeRun?.timedOut) {
+          if (runState.timedOut) {
             finish({ ok: false, code: 'ADD_ACCOUNT_TIMEOUT' });
             return;
           }
@@ -424,14 +431,52 @@ function createIsolatedAgyLoginRunner(options = {}) {
         };
       }
 
-      return await extractIsolatedCredential(isolatedHome, {
+      if (runState.cancelled) {
+        return {
+          ok: false,
+          code: 'ADD_ACCOUNT_CANCELLED',
+          error: 'Add-account authentication was cancelled.'
+        };
+      }
+      if (runState.timedOut) {
+        return {
+          ok: false,
+          code: 'ADD_ACCOUNT_TIMEOUT',
+          error: 'Isolated agy login timed out.'
+        };
+      }
+
+      const extractRes = await extractIsolatedCredential(isolatedHome, {
         fs: fsMod,
         spawn: options.securitySpawn || options.spawn,
         securityBin: options.securityBin
       });
+
+      if (runState.cancelled) {
+        return {
+          ok: false,
+          code: 'ADD_ACCOUNT_CANCELLED',
+          error: 'Add-account authentication was cancelled.'
+        };
+      }
+      if (runState.timedOut) {
+        return {
+          ok: false,
+          code: 'ADD_ACCOUNT_TIMEOUT',
+          error: 'Isolated agy login timed out.'
+        };
+      }
+
+      return extractRes;
     } finally {
-      activeRun = null;
+      if (activeRun === runState) {
+        activeRun = null;
+      }
       if (timer) clearTimeout(timer);
+      if (runState.killTimer) {
+        clearTimeout(runState.killTimer);
+        runState.killTimer = null;
+      }
       try {
         fsMod.rmSync(isolatedHome, { recursive: true, force: true });
       } catch {}

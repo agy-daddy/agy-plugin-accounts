@@ -151,6 +151,7 @@ test('all backend error codes and diagnostic codes render cleanly in both zh-CN 
     ['KEYCHAIN_SWAP_FAILED', {}],
     ['RELAUNCH_FAILED', {}],
     ['OFFICIAL_SLOT_MISSING', {}],
+    ['OFFICIAL_SLOT_DRIFT_DETECTED', { beforeEmail: 'a@example.com', afterEmail: 'b@example.com' }],
     ['BRIDGE_UNAVAILABLE', {}]
   ];
 
