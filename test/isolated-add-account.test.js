@@ -345,6 +345,7 @@ test('security and compliance guard: zero new network permissions, zero runtime 
     ['ADD_ACCOUNT_TIMEOUT', {}],
     ['ISOLATED_LOGIN_FAILED', { exitCode: 1 }],
     ['ISOLATED_CREDENTIAL_MISSING', {}],
+    ['OFFICIAL_SLOT_DRIFT_DETECTED', {}],
     ['NO_ACTIVE_ADD_ACCOUNT', {}]
   ];
   for (const [code, params] of codes) {
@@ -352,5 +353,245 @@ test('security and compliance guard: zero new network permissions, zero runtime 
       const msg = formatErrorCode(locale, code, params);
       assert.ok(msg && !msg.includes('{'), `Localized error ${code} (${locale}) must format cleanly: ${msg}`);
     }
+  }
+});
+
+test('addNewAccount detects official slot drift across missing->present, A->B (ok & ISOLATED_CREDENTIAL_MISSING), sub change, and present->missing', async () => {
+  const scenarios = [
+    {
+      name: 'missing -> present',
+      initialOfficial: null,
+      mutateOfficial(map) {
+        map.set('gemini/antigravity', makeFakeTokenPayload('hijack@example.com', 'HIJACK_SECRET'));
+      },
+      loginResult: {
+        ok: true,
+        secret: `go-keyring-base64:${Buffer.from(makeFakeTokenPayload('bob@example.com', 'BOB_SECRET'), 'utf8').toString('base64')}`,
+        identity: { email: 'bob@example.com', sub: 'sub-bob' }
+      },
+      expected: {
+        beforeExists: false,
+        afterExists: true,
+        beforeEmail: null,
+        afterEmail: 'hijack@example.com',
+        causeCode: null
+      }
+    },
+    {
+      name: 'A -> B on loginRes.ok === true',
+      initialOfficial: makeFakeTokenPayload('alice@example.com', 'ALICE_SECRET'),
+      mutateOfficial(map) {
+        map.set('gemini/antigravity', makeFakeTokenPayload('bob@example.com', 'BOB_SECRET'));
+      },
+      loginResult: {
+        ok: true,
+        secret: `go-keyring-base64:${Buffer.from(makeFakeTokenPayload('bob@example.com', 'BOB_SECRET'), 'utf8').toString('base64')}`,
+        identity: { email: 'bob@example.com', sub: 'sub-bob' }
+      },
+      expected: {
+        beforeExists: true,
+        afterExists: true,
+        beforeEmail: 'alice@example.com',
+        afterEmail: 'bob@example.com',
+        causeCode: null
+      }
+    },
+    {
+      name: 'A -> B on ISOLATED_CREDENTIAL_MISSING',
+      initialOfficial: makeFakeTokenPayload('alice@example.com', 'ALICE_SECRET'),
+      mutateOfficial(map) {
+        map.set('gemini/antigravity', makeFakeTokenPayload('bob@example.com', 'BOB_SECRET'));
+      },
+      loginResult: {
+        ok: false,
+        code: 'ISOLATED_CREDENTIAL_MISSING',
+        error: 'Isolated agy login completed, but no valid credential with email was found.'
+      },
+      expected: {
+        beforeExists: true,
+        afterExists: true,
+        beforeEmail: 'alice@example.com',
+        afterEmail: 'bob@example.com',
+        causeCode: 'ISOLATED_CREDENTIAL_MISSING'
+      }
+    },
+    {
+      name: 'present -> missing',
+      initialOfficial: makeFakeTokenPayload('alice@example.com', 'ALICE_SECRET'),
+      mutateOfficial(map) {
+        map.delete('gemini/antigravity');
+      },
+      loginResult: {
+        ok: true,
+        secret: `go-keyring-base64:${Buffer.from(makeFakeTokenPayload('bob@example.com', 'BOB_SECRET'), 'utf8').toString('base64')}`,
+        identity: { email: 'bob@example.com', sub: 'sub-bob' }
+      },
+      expected: {
+        beforeExists: true,
+        afterExists: false,
+        beforeEmail: 'alice@example.com',
+        afterEmail: null,
+        causeCode: null
+      }
+    }
+  ];
+
+  for (const sc of scenarios) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-drift-guard-'));
+    try {
+      const storage = createMemoryStorage(tmpDir);
+      const initialMap = sc.initialOfficial ? { 'gemini/antigravity': sc.initialOfficial } : {};
+      const kc = createMockKeychain(initialMap);
+      let writeVaultCalls = 0;
+      const origWriteVault = kc.writeVaultSlot.bind(kc);
+      kc.writeVaultSlot = async (opts) => {
+        writeVaultCalls += 1;
+        return origWriteVault(opts);
+      };
+
+      const switcher = createAccountSwitcher({
+        storage,
+        keychain: kc,
+        homeDir: tmpDir,
+        getSessionInfo: async () => ({ email: 'alice@example.com', tier: 'PRO', isRemoteSsh: false }),
+        isolatedLoginRunner: {
+          isInProgress: () => false,
+          cancel: () => ({ ok: false, code: 'NO_ACTIVE_ADD_ACCOUNT' }),
+          async run() {
+            sc.mutateOfficial(kc._map);
+            return sc.loginResult;
+          }
+        }
+      });
+
+      const res = await switcher.addNewAccount();
+      assert.equal(res.ok, false, `${sc.name}: must fail`);
+      assert.equal(res.code, 'OFFICIAL_SLOT_DRIFT_DETECTED', `${sc.name}: must return OFFICIAL_SLOT_DRIFT_DETECTED`);
+      assert.equal(res.beforeExists, sc.expected.beforeExists, `${sc.name}: beforeExists`);
+      assert.equal(res.afterExists, sc.expected.afterExists, `${sc.name}: afterExists`);
+      assert.equal(res.beforeEmail, sc.expected.beforeEmail, `${sc.name}: beforeEmail`);
+      assert.equal(res.afterEmail, sc.expected.afterEmail, `${sc.name}: afterEmail`);
+      assert.equal(res.causeCode, sc.expected.causeCode, `${sc.name}: causeCode`);
+      assert.equal(writeVaultCalls, 0, `${sc.name}: must not write Vault`);
+      assert.equal(storage.readJson('vault-meta.json', null).exists, false, `${sc.name}: must not write vault-meta.json`);
+      const serialized = JSON.stringify(res);
+      assert.equal(serialized.includes('SECRET'), false, `${sc.name}: must not leak any token`);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  }
+
+  // Same email with missing sub on one side must NOT false-positive
+  const tmpNoFalsePos = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-drift-sub-'));
+  try {
+    const storage = createMemoryStorage(tmpNoFalsePos);
+    const kc = createMockKeychain({
+      'gemini/antigravity': JSON.stringify({ email: 'alice@example.com', sub: 'sub-1', refresh_token: 'R1' })
+    });
+    const switcher = createAccountSwitcher({
+      storage,
+      keychain: kc,
+      homeDir: tmpNoFalsePos,
+      getSessionInfo: async () => ({ email: 'alice@example.com', tier: 'PRO', isRemoteSsh: false }),
+      isolatedLoginRunner: {
+        isInProgress: () => false,
+        cancel: () => ({ ok: false, code: 'NO_ACTIVE_ADD_ACCOUNT' }),
+        async run() {
+          kc._map.set('gemini/antigravity', JSON.stringify({ email: 'alice@example.com', refresh_token: 'R1' }));
+          return {
+            ok: true,
+            secret: `go-keyring-base64:${Buffer.from(makeFakeTokenPayload('bob@example.com', 'BOB_SECRET'), 'utf8').toString('base64')}`,
+            identity: { email: 'bob@example.com', sub: 'sub-bob' }
+          };
+        }
+      }
+    });
+    const okRes = await switcher.addNewAccount();
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.account.email, 'bob@example.com');
+  } finally {
+    fs.rmSync(tmpNoFalsePos, { recursive: true, force: true });
+  }
+});
+
+test('addNewAccount cancellation race during credential extraction aborts Vault write and cleans temp dir', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-cancel-extract-'));
+  try {
+    const storage = createMemoryStorage(tmpRoot);
+    const kc = createMockKeychain({
+      'gemini/antigravity': makeFakeTokenPayload('alice@example.com', 'ALICE_SECRET')
+    });
+    let writeVaultCalls = 0;
+    const origWriteVault = kc.writeVaultSlot.bind(kc);
+    kc.writeVaultSlot = async (opts) => {
+      writeVaultCalls += 1;
+      return origWriteVault(opts);
+    };
+
+    const createdHomes = [];
+    let extractionStartedResolve;
+    const extractionStarted = new Promise((resolve) => {
+      extractionStartedResolve = resolve;
+    });
+
+    const runner = createIsolatedAgyLoginRunner({
+      agyBin: '/mock/bin/agy',
+      skipBinaryCheck: true,
+      tmpDir: tmpRoot,
+      spawn(_bin, _args, opts) {
+        createdHomes.push(opts.env.HOME);
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.kill = () => {};
+        setTimeout(() => {
+          const kcDir = path.join(opts.env.HOME, 'Library', 'Keychains');
+          fs.mkdirSync(kcDir, { recursive: true });
+          fs.writeFileSync(path.join(kcDir, 'login.keychain-db'), 'mock', 'utf8');
+          child.emit('close', 0);
+        }, 10);
+        return child;
+      },
+      securitySpawn() {
+        extractionStartedResolve();
+        const secChild = new EventEmitter();
+        secChild.stdin = { write() {}, end() {} };
+        secChild.stdout = new EventEmitter();
+        secChild.stderr = new EventEmitter();
+        secChild.kill = () => {};
+        setTimeout(() => {
+          secChild.stdout.emit('data', `${makeFakeTokenPayload('bob@example.com', 'BOB_SECRET')}\n`);
+          secChild.emit('close', 0);
+        }, 45);
+        return secChild;
+      }
+    });
+
+    const switcher = createAccountSwitcher({
+      storage,
+      keychain: kc,
+      homeDir: tmpRoot,
+      getSessionInfo: async () => ({ email: 'alice@example.com', tier: 'PRO', isRemoteSsh: false }),
+      isolatedLoginRunner: runner
+    });
+
+    const saveAlice = await switcher.saveCurrentAccount({ label: 'Alice' });
+    assert.equal(saveAlice.ok, true);
+    const metaBefore = storage.readJson('vault-meta.json', null).data;
+
+    const addPromise = switcher.addNewAccount();
+    await extractionStarted;
+
+    const cancelRes = switcher.cancelAddAccount();
+    assert.deepEqual(cancelRes, { ok: true, code: 'ADD_ACCOUNT_CANCELLED' });
+
+    const addRes = await addPromise;
+    assert.equal(addRes.ok, false);
+    assert.equal(addRes.code, 'ADD_ACCOUNT_CANCELLED');
+    assert.equal(writeVaultCalls, 0, 'writeVaultSlot must not be called after cancellation during extraction');
+    assert.deepEqual(storage.readJson('vault-meta.json', null).data, metaBefore, 'vault-meta.json must remain unchanged');
+    assert.equal(fs.existsSync(createdHomes[0]), false, 'isolatedHome must be cleaned up');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
