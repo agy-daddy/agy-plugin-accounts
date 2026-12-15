@@ -296,7 +296,6 @@ function createIsolatedAgyLoginRunner(options = {}) {
     const killTimer = setTimeout(() => {
       try { child.kill('SIGKILL'); } catch {}
     }, killGraceMs);
-    if (typeof killTimer.unref === 'function') killTimer.unref();
     return killTimer;
   }
 
@@ -380,7 +379,6 @@ function createIsolatedAgyLoginRunner(options = {}) {
             activeRun.killTimer = terminateChild(child);
           }
         }, timeoutMs);
-        if (typeof timer.unref === 'function') timer.unref();
 
         child.on('error', (err) => {
           if (err?.code === 'ENOENT') {
