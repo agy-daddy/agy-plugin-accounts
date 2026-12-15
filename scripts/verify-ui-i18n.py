@@ -212,6 +212,32 @@ const ctx = {{
   bridge: {{
     async post(route) {{
       if (route === '/state') return mockState;
+      if (route === '/add-new-account') {{
+        if (window.__addResolveMode === 'pending') {{
+          return await new Promise((resolve) => {{
+            window.__resolveAdd = resolve;
+          }});
+        }}
+        const newAcc = {{
+          id: 'acc_3',
+          slotId: 'slot_3',
+          email: 'carol@example.com',
+          label: 'carol@example.com',
+          vaultExists: true,
+          isActive: false
+        }};
+        if (!mockState.accounts.some((a) => a.email === 'carol@example.com')) {{
+          mockState.accounts.push(newAcc);
+        }}
+        return {{ ok: true, mode: 'add-new', account: newAcc }};
+      }}
+      if (route === '/add-cancel') {{
+        if (window.__resolveAdd) {{
+          window.__resolveAdd({{ ok: false, code: 'ADD_ACCOUNT_CANCELLED' }});
+          window.__resolveAdd = null;
+        }}
+        return {{ ok: true, code: 'ADD_ACCOUNT_CANCELLED' }};
+      }}
       if (route === '/switch-account') {{
         return {{
           ok: false,
@@ -226,6 +252,8 @@ const ctx = {{
   }}
 }};
 
+window.__addResolveMode = 'success';
+window.__resolveAdd = null;
 window.__setLocale = (loc) => {{
   currentLocale = loc;
   for (const fn of localeSubs) fn({{ locale: loc }});
@@ -243,6 +271,36 @@ window.__triggerCliBlock = async () => {{
   if (ok) ok.click();
   await new Promise((r) => setTimeout(r, 50));
 }};
+window.__triggerAddInProgress = async () => {{
+  window.__addResolveMode = 'pending';
+  const btns = Array.from(shadow.querySelectorAll('button'));
+  const add = btns.find((b) => !b.disabled && (b.textContent === '添加新账号' || b.textContent === 'Add New Account'));
+  if (add) add.click();
+  await new Promise((r) => setTimeout(r, 60));
+}};
+window.__finishAddSuccess = async () => {{
+  if (window.__resolveAdd) {{
+    const newAcc = {{
+      id: 'acc_3',
+      slotId: 'slot_3',
+      email: 'carol@example.com',
+      label: 'carol@example.com',
+      vaultExists: true,
+      isActive: false
+    }};
+    if (!mockState.accounts.some((a) => a.email === 'carol@example.com')) {{
+      mockState.accounts.push(newAcc);
+    }}
+    window.__resolveAdd({{ ok: true, mode: 'add-new', account: newAcc }});
+    window.__resolveAdd = null;
+  }} else {{
+    window.__addResolveMode = 'success';
+    const btns = Array.from(shadow.querySelectorAll('button'));
+    const add = btns.find((b) => !b.disabled && (b.textContent === '添加新账号' || b.textContent === 'Add New Account'));
+    if (add) add.click();
+  }}
+  await new Promise((r) => setTimeout(r, 80));
+}};
 
 window.__mountReady = renderer.mount(ctx);
 </script>
@@ -254,6 +312,7 @@ window.__mountReady = renderer.mount(ctx);
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--out-dir', default=str(REPO_DIR / 'tmp-screenshots'))
+    parser.add_argument('--scenario', choices=['cli-block', 'add-account', 'all'], default='cli-block')
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -274,38 +333,64 @@ def main() -> None:
             page.evaluate('window.__mountReady')
             page.wait_for_timeout(120)
 
-            page.evaluate('window.__triggerCliBlock()')
-            page.wait_for_timeout(100)
+            scenarios = ['cli-block', 'add-in-progress', 'add-success'] if args.scenario == 'all' else (
+                ['add-in-progress', 'add-success'] if args.scenario == 'add-account' else ['cli-block']
+            )
 
-            for loc in ['zh-CN', 'en']:
-                page.evaluate(f'window.__setLocale({json.dumps(loc)})')
-                page.wait_for_timeout(80)
-                for theme in ['light', 'dark']:
-                    page.evaluate(f'window.__setTheme({json.dumps(theme)})')
+            for sc in scenarios:
+                if sc == 'cli-block':
+                    page.evaluate('window.__triggerCliBlock()')
+                elif sc == 'add-in-progress':
+                    page.evaluate('window.__triggerAddInProgress()')
+                elif sc == 'add-success':
+                    page.evaluate('window.__finishAddSuccess()')
+                page.wait_for_timeout(100)
+
+                for loc in ['zh-CN', 'en']:
+                    page.evaluate(f'window.__setLocale({json.dumps(loc)})')
                     page.wait_for_timeout(80)
-                    shot = out_dir / f'accounts-{loc}-{theme}.png'
-                    page.locator('.shell').screenshot(path=str(shot))
-                    text = page.evaluate("""() => ({
-                      title: document.getElementById('popover-title').textContent,
-                      badge: document.getElementById('topbar-badge').textContent,
-                      body: document.getElementById('popover-host').shadowRoot.textContent
-                    })""")
-                    if loc == 'zh-CN':
-                        assert '多账号冷切换' in text['title'], text['title']
-                        assert '检测到 1 个正在运行的 agy CLI 进程' in text['body'], text['body']
-                        assert 'Detected 1 running agy CLI process' not in text['body'], text['body']
-                    else:
-                        assert 'Multi-Account Cold Switcher' in text['title'], text['title']
-                        assert 'Detected 1 running agy CLI process(es)' in text['body'], text['body']
-                        assert not re.search(r'[\u4e00-\u9fff]', text['title'] + text['body']), text
-                    assert not re.search(r'\{[a-zA-Z0-9_]+\}', text['body']), text['body']
-                    results.append({
-                        'locale': loc,
-                        'theme': theme,
-                        'screenshot': str(shot),
-                        'title': text['title'],
-                        'badge': text['badge']
-                    })
+                    for theme in ['light', 'dark']:
+                        page.evaluate(f'window.__setTheme({json.dumps(theme)})')
+                        page.wait_for_timeout(80)
+                        prefix = 'accounts' if sc == 'cli-block' else f'accounts-{sc}'
+                        shot = out_dir / f'{prefix}-{loc}-{theme}.png'
+                        page.locator('.shell').screenshot(path=str(shot))
+                        text = page.evaluate("""() => ({
+                          title: document.getElementById('popover-title').textContent,
+                          badge: document.getElementById('topbar-badge').textContent,
+                          body: document.getElementById('popover-host').shadowRoot.textContent
+                        })""")
+                        if loc == 'zh-CN':
+                            assert '多账号冷切换' in text['title'], text['title']
+                            if sc == 'cli-block':
+                                assert '检测到 1 个正在运行的 agy CLI 进程' in text['body'], text['body']
+                                assert 'Detected 1 running agy CLI process' not in text['body'], text['body']
+                            elif sc == 'add-in-progress':
+                                assert '等待浏览器完成 Google 授权' in text['body'], text['body']
+                                assert '取消认证' in text['body'], text['body']
+                            elif sc == 'add-success':
+                                assert 'carol@example.com' in text['body'], text['body']
+                                assert '点击「切换」即可生效' in text['body'], text['body']
+                        else:
+                            assert 'Multi-Account Cold Switcher' in text['title'], text['title']
+                            if sc == 'cli-block':
+                                assert 'Detected 1 running agy CLI process(es)' in text['body'], text['body']
+                            elif sc == 'add-in-progress':
+                                assert 'Waiting for browser Google sign-in' in text['body'], text['body']
+                                assert 'Cancel Sign-In' in text['body'], text['body']
+                            elif sc == 'add-success':
+                                assert 'carol@example.com' in text['body'], text['body']
+                                assert 'Click Switch to activate it' in text['body'], text['body']
+                            assert not re.search(r'[\u4e00-\u9fff]', text['title'] + text['body']), text
+                        assert not re.search(r'\{[a-zA-Z0-9_]+\}', text['body']), text['body']
+                        results.append({
+                            'scenario': sc,
+                            'locale': loc,
+                            'theme': theme,
+                            'screenshot': str(shot),
+                            'title': text['title'],
+                            'badge': text['badge']
+                        })
 
             browser.close()
 

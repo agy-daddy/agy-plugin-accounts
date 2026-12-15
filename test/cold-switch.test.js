@@ -122,19 +122,19 @@ test('accountSwitcher guards zero plaintext on disk, CLI process, identity misma
     assert.equal(mismatchRes.ok, false);
     assert.equal(mismatchRes.code, 'IDENTITY_MISMATCH');
 
-    // Restore session to Alice, test CLI process block on addNewAccount
+    // Restore session to Alice, test CLI process block on switchAccount
     session = { email: 'alice@example.com', tier: 'pro', isRemoteSsh: false };
     procs = [{ pid: 4242, comm: 'agy', args: 'agy chat' }];
-    const cliBlocked = await switcher.addNewAccount({ confirm: true });
+    const cliBlocked = await switcher.switchAccount({ accountId: saveRes.account.id, confirm: true });
     assert.equal(cliBlocked.ok, false);
     assert.equal(cliBlocked.code, 'ACTIVE_CLI_PROCESS');
 
-    // Clear CLI proc, addNewAccount succeeds and backs up Alice without revoking token
+    // Clear CLI proc, switchAccount succeeds and spawns cold-switch helper
     procs = [];
-    const addRes = await switcher.addNewAccount({ confirm: true });
-    assert.equal(addRes.ok, true);
+    const switchRes = await switcher.switchAccount({ accountId: saveRes.account.id, confirm: true });
+    assert.equal(switchRes.ok, true);
     assert.equal(spawnedJobs.length, 1);
-    assert.equal(spawnedJobs[0].mode, 'add-new');
+    assert.equal(spawnedJobs[0].mode, 'switch');
     assert.ok(kc._map.has(`vault/${saveRes.account.slotId}`));
 
     // SSH guard

@@ -28,7 +28,8 @@ const ACCOUNT_ROUTE_MAP = Object.freeze({
   updateLabel: '/update-label',
   deleteAccount: '/delete-account',
   switchAccount: '/switch-account',
-  addNewAccount: '/add-new-account'
+  addNewAccount: '/add-new-account',
+  cancelAdd: '/add-cancel'
 });
 
 function normalizeStatePayload(raw) {
@@ -71,7 +72,6 @@ async function mount(ctx) {
   let disposed = false;
   let confirmingSwitchId = null;
   let confirmingDeleteId = null;
-  let confirmingAddNew = false;
   let editingLabelId = null;
   let editingLabelDraft = '';
   let popBodyEl = null;
@@ -155,8 +155,13 @@ async function mount(ctx) {
         feedback = { kind: 'ok', key: 'feedback.deleted' };
       } else if (method === 'updateLabel' && res?.ok) {
         feedback = { kind: 'ok', key: 'feedback.labelUpdated' };
-      } else if ((method === 'switchAccount' || method === 'addNewAccount') && res?.ok) {
+      } else if (method === 'switchAccount' && res?.ok) {
         feedback = { kind: 'ok', key: 'feedback.coldSwitchStarted' };
+      } else if (method === 'addNewAccount' && res?.ok) {
+        feedback = { kind: 'ok', key: 'feedback.addedToVault', vars: { email: res.account?.email || '' } };
+        void callAccounts('getState', null, { silent: true });
+      } else if (method === 'cancelAdd' && res?.ok) {
+        feedback = { kind: 'warn', key: 'feedback.addCancelled' };
       }
       return res;
     } catch (err) {
@@ -201,7 +206,8 @@ async function mount(ctx) {
     const sessionDiag = vaultState?.sessionDiagnostic || null;
     const isSsh = Boolean(vaultState?.isRemoteSsh);
     const isSupported = vaultState?.supported !== false;
-    const isBusy = Boolean(pendingAction);
+    const isBusy = Boolean(pendingAction) || Boolean(vaultState?.addingAccount);
+    const isAddingAccount = pendingAction === 'addNewAccount' || Boolean(vaultState?.addingAccount);
     const actionsDisabled = isSsh || !isSupported || isBusy;
 
     // 1. Remote SSH notice
@@ -278,7 +284,6 @@ async function mount(ctx) {
         btn.addEventListener('click', () => {
           confirmingSwitchId = acc.id;
           confirmingDeleteId = null;
-          confirmingAddNew = false;
           renderBody();
         });
         quickActions.appendChild(btn);
@@ -331,42 +336,39 @@ async function mount(ctx) {
     });
     topActions.appendChild(saveBtn);
 
-    const addBtn = createEl(doc, 'button', 'agy-acc-btn', t(locale, 'action.addNew'));
+    const addBtn = createEl(
+      doc,
+      'button',
+      'agy-acc-btn',
+      isAddingAccount ? t(locale, 'action.addingNew') : t(locale, 'action.addNew')
+    );
     addBtn.type = 'button';
     addBtn.disabled = actionsDisabled;
     addBtn.addEventListener('click', () => {
-      confirmingAddNew = !confirmingAddNew;
       confirmingSwitchId = null;
       confirmingDeleteId = null;
-      renderBody();
+      void callAccounts('addNewAccount', {});
     });
     topActions.appendChild(addBtn);
     currentCard.appendChild(topActions);
 
-    if (confirmingAddNew) {
+    if (isAddingAccount) {
       const box = createEl(doc, 'div', 'agy-acc-confirm');
-      box.appendChild(
-        createEl(
-          doc,
-          'div',
-          null,
-          t(locale, 'confirm.addNewDesc')
-        )
-      );
+      box.appendChild(createEl(doc, 'div', null, t(locale, 'addNew.inProgress')));
       const row = createEl(doc, 'div', 'agy-acc-actions');
-      const okBtn = createEl(doc, 'button', 'agy-acc-btn agy-acc-btn--primary', t(locale, 'action.confirmAddNew'));
-      okBtn.type = 'button';
-      okBtn.addEventListener('click', () => {
-        confirmingAddNew = false;
-        void callAccounts('addNewAccount', { confirm: true });
-      });
-      const cancelBtn = createEl(doc, 'button', 'agy-acc-btn', t(locale, 'action.cancel'));
+      const cancelBtn = createEl(doc, 'button', 'agy-acc-btn', t(locale, 'action.cancelAdd'));
       cancelBtn.type = 'button';
+      cancelBtn.disabled = pendingAction === 'cancelAdd';
       cancelBtn.addEventListener('click', () => {
-        confirmingAddNew = false;
-        renderBody();
+        if (typeof ctx.bridge?.post === 'function') {
+          void ctx.bridge.post(ACCOUNT_ROUTE_MAP.cancelAdd, {}).then((res) => {
+            if (!disposed && res?.ok) {
+              feedback = { kind: 'warn', key: 'feedback.addCancelled' };
+              renderBody();
+            }
+          }).catch(() => {});
+        }
       });
-      row.appendChild(okBtn);
       row.appendChild(cancelBtn);
       box.appendChild(row);
       currentCard.appendChild(box);
@@ -440,7 +442,6 @@ async function mount(ctx) {
           switchBtn.addEventListener('click', () => {
             confirmingSwitchId = acc.id;
             confirmingDeleteId = null;
-            confirmingAddNew = false;
             renderBody();
           });
           itemActions.appendChild(switchBtn);
@@ -459,7 +460,6 @@ async function mount(ctx) {
           delBtn.addEventListener('click', () => {
             confirmingDeleteId = acc.id;
             confirmingSwitchId = null;
-            confirmingAddNew = false;
             renderBody();
           });
           itemActions.appendChild(delBtn);

@@ -245,9 +245,9 @@ test('isolated-runtime + DynamicBridgeServer end-to-end Bridge contract covers a
     assert.equal(switchRes.ok, false);
     assert.equal(switchRes.code, 'CONFIRM_REQUIRED');
 
-    const addRes = await postRoute('/add-new-account', { confirm: false });
-    assert.equal(addRes.ok, false);
-    assert.equal(addRes.code, 'CONFIRM_REQUIRED');
+    const cancelRes = await postRoute('/add-cancel', {});
+    assert.equal(cancelRes.ok, false);
+    assert.equal(cancelRes.code, 'NO_ACTIVE_ADD_ACCOUNT');
 
     await harness.unloadPlugin('community.accounts');
     harness.assertCleanDispose('community.accounts');

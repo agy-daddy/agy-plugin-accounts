@@ -6,6 +6,7 @@ const path = require('node:path');
 const cp = require('node:child_process');
 const crypto = require('node:crypto');
 const { createKeychainAdapter } = require('./keychain');
+const { createIsolatedAgyLoginRunner } = require('./isolated-agy-login');
 
 const VAULT_META_FILE = 'vault-meta.json';
 const LAST_SWITCH_FILE = 'last-switch.json';
@@ -73,6 +74,8 @@ function createAccountSwitcher(options = {}) {
   const getSessionInfo = options.getSessionInfo || (async () => ({ email: null, isRemoteSsh: false }));
   const fsMod = options.fs || fs;
   const homeDir = options.homeDir || os.homedir();
+  const isolatedLoginRunner = options.isolatedLoginRunner || createIsolatedAgyLoginRunner(options.isolatedLoginOptions || {});
+  const onStateChange = typeof options.onStateChange === 'function' ? options.onStateChange : null;
 
   function readMeta() {
     const res = storage.readJson(VAULT_META_FILE, {
@@ -170,6 +173,7 @@ function createAccountSwitcher(options = {}) {
       accounts: enrichedAccounts,
       activeAccountId: meta.activeAccountId,
       activeCliCount: getActiveCliProcesses().length,
+      addingAccount: Boolean(isolatedLoginRunner.isInProgress?.()),
       lastSwitchResult: readLastSwitch()
     };
   }
@@ -411,48 +415,86 @@ function createAccountSwitcher(options = {}) {
     };
   }
 
-  async function addNewAccount({ confirm = false } = {}) {
-    const guard = await prepareColdSwitchGuard(confirm);
-    if (!guard.ok) return guard;
-
-    const meta = readMeta();
-    let fromAccountId = meta.activeAccountId;
-    let fromSlotId = null;
-
-    // Backup current account without revoking its Refresh Token
-    const officialProbe = await keychain.probeOfficialSlot();
-    if (officialProbe.exists) {
-      const saveRes = await saveCurrentAccount();
-      if (!saveRes.ok) return saveRes;
-      fromAccountId = saveRes.account.id;
-      fromSlotId = saveRes.account.slotId;
+  async function addNewAccount(opts = {}) {
+    if (!keychain.supported) {
+      return {
+        ok: false,
+        code: 'KEYCHAIN_UNSUPPORTED_PLATFORM',
+        platform: keychain.platform,
+        error: `Keychain is not supported on ${keychain.platform}`
+      };
+    }
+    const session = await getSessionInfo();
+    if (isRemoteSshSession(session)) {
+      return {
+        ok: false,
+        code: 'SSH_UNSUPPORTED',
+        error: 'Zero-Patch mode does not support in-place account switching over built-in Remote SSH.'
+      };
     }
 
-    const pluginDataDir = storage.pluginDir || path.join(homeDir, '.agy-daddy', 'plugins-data', 'community.accounts');
-    const jobFile = writeJobFile({
-      mode: 'add-new',
-      fromAccountId,
-      fromSlotId,
-      toAccountId: null,
-      toSlotId: null,
-      homeDir,
-      appSupportDir: path.join(homeDir, 'Library', 'Application Support', 'Antigravity'),
-      geminiDir: path.join(homeDir, '.gemini'),
-      onboardingDir: path.join(pluginDataDir, 'onboarding'),
-      resultFile: path.join(pluginDataDir, LAST_SWITCH_FILE),
-      preserveOnboarding: guard.settings.preserveOnboardingPerAccount !== false,
-      launcherCommand: guard.settings.launcherCommand || 'agy-daddy',
-      appPath: guard.settings.antigravityAppPath || '/Applications/Antigravity.app',
-      timeoutMs: (guard.settings.coldStopTimeoutSec || 15) * 1000
-    });
+    const loginPromise = isolatedLoginRunner.run({ timeoutMs: opts.timeoutMs });
+    if (onStateChange) {
+      void Promise.resolve().then(() => onStateChange());
+    }
+    const loginRes = await loginPromise;
+    if (!loginRes.ok) {
+      return loginRes;
+    }
 
-    const spawnRes = spawnHelper(jobFile);
+    const resolvedEmail = normalizeEmail(loginRes.identity?.email);
+    if (!resolvedEmail) {
+      return {
+        ok: false,
+        code: 'IDENTITY_UNKNOWN',
+        error: 'Unable to determine account email from isolated login credential.'
+      };
+    }
+
+    const meta = readMeta();
+    const existingIdx = meta.accounts.findIndex((a) => normalizeEmail(a.email) === resolvedEmail);
+    const slotId = existingIdx >= 0 ? meta.accounts[existingIdx].slotId : makeSlotId(resolvedEmail);
+    const existing = existingIdx >= 0 ? meta.accounts[existingIdx] : null;
+    const label = (typeof opts.label === 'string' && opts.label.trim()) || existing?.label || resolvedEmail;
+
+    const writeRes = await keychain.writeVaultSlot({
+      slotId,
+      secret: loginRes.secret,
+      label
+    });
+    if (!writeRes.ok) {
+      return writeRes;
+    }
+
+    const now = new Date().toISOString();
+    const record = {
+      id: existing ? existing.id : `acc_${crypto.randomBytes(6).toString('hex')}`,
+      slotId,
+      email: resolvedEmail,
+      label,
+      tier: existing?.tier || 'standard',
+      savedAt: now,
+      lastSwitchedAt: existing?.lastSwitchedAt || null
+    };
+
+    if (existingIdx >= 0) {
+      meta.accounts[existingIdx] = record;
+    } else {
+      meta.accounts.push(record);
+    }
+    // Preserve activeAccountId and never touch official ("gemini", "antigravity") slot
+    writeMeta(meta);
+
     return {
       ok: true,
       mode: 'add-new',
-      backedUpAccountId: fromAccountId,
-      helperPid: spawnRes?.pid || null
+      account: record,
+      updated: existingIdx >= 0
     };
+  }
+
+  function cancelAddAccount() {
+    return isolatedLoginRunner.cancel();
   }
 
   return {
@@ -462,6 +504,7 @@ function createAccountSwitcher(options = {}) {
     deleteAccount,
     switchAccount,
     addNewAccount,
+    cancelAddAccount,
     getActiveCliProcesses
   };
 }
