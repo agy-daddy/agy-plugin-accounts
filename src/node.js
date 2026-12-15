@@ -124,7 +124,10 @@ async function activate(host) {
   const switcher = createAccountSwitcher({
     storage: host.storage,
     getSettings: readSettings,
-    getSessionInfo
+    getSessionInfo,
+    onStateChange: () => {
+      void publishState();
+    }
   });
 
   async function publishState() {
@@ -165,6 +168,11 @@ async function activate(host) {
       const res = await switcher.addNewAccount(payload);
       await publishState();
       return res;
+    },
+    async cancelAddAccount() {
+      const res = switcher.cancelAddAccount();
+      await publishState();
+      return res;
     }
   };
 
@@ -194,7 +202,8 @@ async function activate(host) {
     ['/update-label', async (body) => await serviceMethods.updateLabel(body || {})],
     ['/delete-account', async (body) => await serviceMethods.deleteAccount(body || {})],
     ['/switch-account', async (body) => await serviceMethods.switchAccount(body || {})],
-    ['/add-new-account', async (body) => await serviceMethods.addNewAccount(body || {})]
+    ['/add-new-account', async (body) => await serviceMethods.addNewAccount(body || {})],
+    ['/add-cancel', async () => await serviceMethods.cancelAddAccount()]
   ];
   const stopRoutes = [];
   if (host.bridge?.registerRoute) {

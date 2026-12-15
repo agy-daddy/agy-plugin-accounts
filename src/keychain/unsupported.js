@@ -31,6 +31,9 @@ function createUnsupportedKeychainAdapter(platform) {
     async backupOfficialToVault() {
       return fail();
     },
+    async writeVaultSlot() {
+      return fail();
+    },
     async restoreVaultToOfficial() {
       return fail();
     },

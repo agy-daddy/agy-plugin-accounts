@@ -96,8 +96,8 @@
       {
         "id": "accounts.addNew",
         "title": {
-          "zh-CN": "添加新账号（备份当前并冷切登录）",
-          "en": "Add New Account (Backup & Cold Switch)"
+          "zh-CN": "添加新账号（独立登录直存 Vault）",
+          "en": "Add New Account (Isolated Login to Vault)"
         }
       }
     ],

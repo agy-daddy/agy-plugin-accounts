@@ -317,6 +317,26 @@ function createMacosKeychainAdapter(options = {}) {
       };
     },
     /**
+     * Write a credential payload directly to a plugin Vault slot without touching
+     * the official ("gemini", "antigravity") slot.
+     * @param {{ slotId?: string, secret?: string, label?: string | null }} [opts]
+     */
+    async writeVaultSlot({ slotId, secret, label = null } = {}) {
+      const safeSlot = validateKeychainToken(slotId, 'slotId');
+      const writeRes = await writeSecretInMemory(
+        VAULT_SERVICE,
+        safeSlot,
+        secret,
+        label || `Agy-Daddy Vault (${safeSlot})`
+      );
+      if (!writeRes.ok) return writeRes;
+      return {
+        ok: true,
+        slotId: safeSlot,
+        identity: extractEmbeddedIdentity(secret)
+      };
+    },
+    /**
      * @param {{ slotId?: string }} [opts]
      */
     async restoreVaultToOfficial({ slotId } = {}) {
