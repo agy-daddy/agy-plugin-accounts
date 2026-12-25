@@ -536,15 +536,11 @@ async function mount(ctx) {
     }
 
     const label = t(locale, 'badge.accounts');
-    const anyActive = Boolean(
-      (gui.activeSession?.authenticated && gui.activeSession?.email) ||
-      (cli.activeSession?.authenticated && cli.activeSession?.email)
-    );
 
     return {
       label,
       badge: count > 0 ? String(count) : null,
-      tone: anyActive ? 'accent' : '',
+      tone: '',
       title
     };
   }
