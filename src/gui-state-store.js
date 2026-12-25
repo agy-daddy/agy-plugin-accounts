@@ -25,8 +25,224 @@ const GUI_ALL_MANAGED_KEYS = Object.freeze([
 
 const ALLOWED_MANAGED_KEY_SET = new Set(GUI_ALL_MANAGED_KEYS);
 
+const JETSKI_SNAPSHOT_VERSION = 2;
+const JETSKI_SNAPSHOT_KIND = 'antigravity-gui-snapshot-v2';
+
 function getDefaultStateDbPath(homeDir = os.homedir()) {
   return path.join(homeDir, 'Library', 'Application Support', 'Antigravity', 'User', 'globalStorage', 'state.vscdb');
+}
+
+function getJetskiGuiAuthPaths(options = {}) {
+  const homeDir = options.homeDir || os.homedir();
+  const geminiDir = options.geminiDir || path.join(homeDir, '.gemini');
+  const appSupportDir = options.appSupportDir || path.join(homeDir, 'Library', 'Application Support', 'Antigravity');
+  return {
+    jetskiUnified: path.join(geminiDir, 'jetski-standalone-oauth-token-unified'),
+    antigravityOauth: path.join(geminiDir, 'antigravity', 'antigravity-oauth-token'),
+    googleAccounts: path.join(geminiDir, 'google_accounts.json'),
+    credentialUserScope: path.join(appSupportDir, 'credential-user-scope')
+  };
+}
+
+function decodeJwtClaims(token) {
+  if (typeof token !== 'string') return null;
+  const parts = token.split('.');
+  if (parts.length !== 3) return null;
+  try {
+    const b64 = parts[1].replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64.length % 4 === 0 ? '' : '='.repeat(4 - (b64.length % 4));
+    const parsed = JSON.parse(Buffer.from(b64 + pad, 'base64').toString('utf8'));
+    if (!parsed || typeof parsed !== 'object') return null;
+    return {
+      email: normalizeEmail(parsed.email),
+      name: typeof parsed.name === 'string' && parsed.name.trim() ? parsed.name.trim() : null
+    };
+  } catch {
+    return null;
+  }
+}
+
+function hasJetskiGuiAuth(options = {}) {
+  const fsMod = options.fs || fs;
+  const paths = getJetskiGuiAuthPaths(options);
+  return Boolean(fsMod.existsSync(paths.jetskiUnified) || fsMod.existsSync(paths.antigravityOauth));
+}
+
+function hasGuiStorage(options = {}) {
+  const fsMod = options.fs || fs;
+  const dbPath = options.dbPath;
+  return hasJetskiGuiAuth(options) || Boolean(dbPath && fsMod.existsSync(dbPath));
+}
+
+function readJsonFileSafe(fsMod, filePath) {
+  try {
+    if (!fsMod.existsSync(filePath)) return null;
+    const raw = fsMod.readFileSync(filePath, 'utf8');
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+function readJetskiGuiIdentity(options = {}) {
+  const fsMod = options.fs || fs;
+  const paths = getJetskiGuiAuthPaths(options);
+  const unified = readJsonFileSafe(fsMod, paths.jetskiUnified);
+  const oauth = readJsonFileSafe(fsMod, paths.antigravityOauth);
+  const accounts = readJsonFileSafe(fsMod, paths.googleAccounts);
+  const jwtClaims = decodeJwtClaims(oauth?.id_token);
+
+  const email =
+    normalizeEmail(unified?.id_token_email) ||
+    normalizeEmail(oauth?.id_token_email) ||
+    normalizeEmail(jwtClaims?.email) ||
+    normalizeEmail(accounts?.active) ||
+    null;
+
+  const name =
+    (typeof jwtClaims?.name === 'string' && jwtClaims.name.trim()) ||
+    null;
+
+  const hasAuthToken = Boolean(
+    (unified && unified.token) ||
+    (oauth && oauth.token)
+  );
+
+  return {
+    ok: true,
+    dbExists: true,
+    storageMode: 'jetski-v2',
+    authenticated: Boolean(email && hasAuthToken),
+    email,
+    name,
+    tier: null,
+    hasAuthToken
+  };
+}
+
+function readGuiIdentity(options = {}) {
+  if (hasJetskiGuiAuth(options)) {
+    return readJetskiGuiIdentity(options);
+  }
+  const res = readGuiIdentityFromDb(options.dbPath, options);
+  return { ...res, storageMode: 'legacy-vscdb' };
+}
+
+function readGuiSnapshot(options = {}) {
+  const fsMod = options.fs || fs;
+  if (hasJetskiGuiAuth(options)) {
+    const paths = getJetskiGuiAuthPaths(options);
+    /** @type {Record<string, string | null>} */
+    const files = {};
+    for (const [key, filePath] of Object.entries(paths)) {
+      if (fsMod.existsSync(filePath)) {
+        files[key] = fsMod.readFileSync(filePath, 'utf8');
+      } else {
+        files[key] = null;
+      }
+    }
+    const identity = readJetskiGuiIdentity(options);
+    return {
+      ok: true,
+      identity,
+      snapshot: {
+        version: JETSKI_SNAPSHOT_VERSION,
+        kind: JETSKI_SNAPSHOT_KIND,
+        files
+      }
+    };
+  }
+  return readGuiSnapshotFromDb(options.dbPath, options);
+}
+
+function writeFileAtomic(fsMod, targetPath, content) {
+  fsMod.mkdirSync(path.dirname(targetPath), { recursive: true });
+  const tmpPath = `${targetPath}.tmp-${process.pid}-${Date.now()}`;
+  fsMod.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
+  fsMod.renameSync(tmpPath, targetPath);
+}
+
+function writeGuiSnapshot(snapshot, options = {}) {
+  const fsMod = options.fs || fs;
+  if (
+    snapshot &&
+    typeof snapshot === 'object' &&
+    (snapshot.version === JETSKI_SNAPSHOT_VERSION || snapshot.kind === JETSKI_SNAPSHOT_KIND) &&
+    snapshot.files &&
+    typeof snapshot.files === 'object'
+  ) {
+    const paths = getJetskiGuiAuthPaths(options);
+    /** @type {Record<string, string | null>} */
+    const backups = {};
+    for (const [key, filePath] of Object.entries(paths)) {
+      if (fsMod.existsSync(filePath)) {
+        try {
+          backups[key] = fsMod.readFileSync(filePath, 'utf8');
+        } catch {
+          backups[key] = null;
+        }
+      } else {
+        backups[key] = null;
+      }
+    }
+
+    try {
+      for (const [key, filePath] of Object.entries(paths)) {
+        if (!Object.prototype.hasOwnProperty.call(snapshot.files, key)) continue;
+        const val = snapshot.files[key];
+        if (typeof val === 'string') {
+          writeFileAtomic(fsMod, filePath, val);
+        } else if (val === null && fsMod.existsSync(filePath)) {
+          fsMod.rmSync(filePath, { force: true });
+        }
+      }
+      return { ok: true, storageMode: 'jetski-v2' };
+    } catch (err) {
+      // Best-effort rollback of modified files
+      for (const [key, filePath] of Object.entries(paths)) {
+        try {
+          if (typeof backups[key] === 'string') {
+            writeFileAtomic(fsMod, filePath, backups[key]);
+          } else if (backups[key] === null && fsMod.existsSync(filePath)) {
+            fsMod.rmSync(filePath, { force: true });
+          }
+        } catch {}
+      }
+      return {
+        ok: false,
+        code: 'GUI_WRITE_FAILED',
+        error: err?.message || 'Failed to write Antigravity 2.x GUI credentials.'
+      };
+    }
+  }
+
+  return writeGuiSnapshotToDb(options.dbPath, snapshot, options);
+}
+
+function clearGuiAuth(options = {}) {
+  const fsMod = options.fs || fs;
+  const paths = getJetskiGuiAuthPaths(options);
+  let clearedAny = false;
+  for (const filePath of Object.values(paths)) {
+    if (fsMod.existsSync(filePath)) {
+      fsMod.rmSync(filePath, { force: true });
+      clearedAny = true;
+    }
+  }
+  if (options.dbPath && fsMod.existsSync(options.dbPath)) {
+    const dbRes = clearGuiAuthInDb(options.dbPath, options);
+    if (!dbRes.ok) return dbRes;
+    clearedAny = true;
+  }
+  if (!clearedAny) {
+    return {
+      ok: false,
+      code: 'GUI_DB_MISSING',
+      error: 'Antigravity GUI credential storage was not found.'
+    };
+  }
+  return { ok: true };
 }
 
 function toSqlTextExpr(val) {
@@ -319,10 +535,17 @@ module.exports = {
   GUI_ONBOARDING_KEY,
   GUI_ALL_MANAGED_KEYS,
   getDefaultStateDbPath,
+  getJetskiGuiAuthPaths,
+  hasJetskiGuiAuth,
+  hasGuiStorage,
   toSqlTextExpr,
   parseGuiAuthStatusMetadata,
   readGuiIdentityFromDb,
   readGuiSnapshotFromDb,
   writeGuiSnapshotToDb,
-  clearGuiAuthInDb
+  clearGuiAuthInDb,
+  readGuiIdentity,
+  readGuiSnapshot,
+  writeGuiSnapshot,
+  clearGuiAuth
 };

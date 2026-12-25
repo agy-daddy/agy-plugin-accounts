@@ -10,8 +10,9 @@ const { createIsolatedAgyLoginRunner } = require('./isolated-agy-login');
 const { isAntigravityRuntimeProcess, runColdSwitch } = require('./cold-switch-helper');
 const {
   getDefaultStateDbPath,
-  readGuiIdentityFromDb,
-  readGuiSnapshotFromDb
+  hasGuiStorage,
+  readGuiIdentity,
+  readGuiSnapshot
 } = require('./gui-state-store');
 
 const VAULT_META_FILE = 'vault-meta.json';
@@ -209,8 +210,8 @@ function createAccountSwitcher(options = {}) {
       });
     }
 
-    // Offline GUI identity probe via sqlite3 (non-secret metadata only)
-    const guiIdentity = readGuiIdentityFromDb(dbPath, { fs: fsMod, runSqlite });
+    // Offline GUI identity probe (Jetski 2.x files preferred, legacy state.vscdb fallback)
+    const guiIdentity = readGuiIdentity({ dbPath, homeDir, fs: fsMod, runSqlite });
     const guiActiveEmail = normalizeEmail(guiIdentity.email);
     const enrichedGuiAccounts = [];
     for (const acc of meta.gui.accounts) {
@@ -305,7 +306,7 @@ function createAccountSwitcher(options = {}) {
       };
     }
 
-    const snapRes = readGuiSnapshotFromDb(dbPath, { fs: fsMod, runSqlite });
+    const snapRes = readGuiSnapshot({ dbPath, homeDir, fs: fsMod, runSqlite });
     if (!snapRes.ok) {
       return snapRes;
     }
@@ -315,7 +316,7 @@ function createAccountSwitcher(options = {}) {
       return {
         ok: false,
         code: 'IDENTITY_UNKNOWN',
-        error: 'Unable to determine GUI account email from state.vscdb.'
+        error: 'Unable to determine GUI account email.'
       };
     }
 
@@ -666,18 +667,18 @@ function createAccountSwitcher(options = {}) {
         error: `GUI Keychain credential missing for ${target.email}`
       };
     }
-    if (!fsMod.existsSync(dbPath)) {
+    if (!hasGuiStorage({ dbPath, homeDir, fs: fsMod })) {
       return {
         ok: false,
         code: 'GUI_DB_MISSING',
-        error: 'Antigravity GUI state.vscdb was not found.'
+        error: 'Antigravity GUI credential storage was not found.'
       };
     }
 
     // Auto-backup current GUI account if authenticated before switching away
     let fromAccountId = meta.gui.activeAccountId;
     let fromSlotId = null;
-    const currentGui = readGuiIdentityFromDb(dbPath, { fs: fsMod, runSqlite });
+    const currentGui = readGuiIdentity({ dbPath, homeDir, fs: fsMod, runSqlite });
     if (currentGui.ok && currentGui.authenticated && currentGui.email) {
       const saveRes = await saveCurrentGuiAccount();
       if (!saveRes.ok && saveRes.code !== 'IDENTITY_UNKNOWN') {
@@ -780,16 +781,16 @@ function createAccountSwitcher(options = {}) {
         error: 'Zero-Patch mode does not support in-place account switching over built-in Remote SSH.'
       };
     }
-    if (!fsMod.existsSync(dbPath)) {
+    if (!hasGuiStorage({ dbPath, homeDir, fs: fsMod })) {
       return {
         ok: false,
         code: 'GUI_DB_MISSING',
-        error: 'Antigravity GUI state.vscdb was not found.'
+        error: 'Antigravity GUI credential storage was not found.'
       };
     }
 
     // Backup current GUI account before clearing auth slots
-    const currentGui = readGuiIdentityFromDb(dbPath, { fs: fsMod, runSqlite });
+    const currentGui = readGuiIdentity({ dbPath, homeDir, fs: fsMod, runSqlite });
     let fromAccountId = null;
     if (currentGui.ok && currentGui.authenticated && currentGui.email) {
       const saveRes = await saveCurrentGuiAccount();
