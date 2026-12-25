@@ -86,10 +86,19 @@ function parseUserStatus(raw) {
   return { email, tier, isRemoteSsh };
 }
 
+/**
+ * @param {{
+ *   settings?: Record<string, any>,
+ *   switcher?: { getActiveGuiProcesses?: () => any[] } | null,
+ *   spawn?: typeof cp.spawn,
+ *   platform?: string,
+ *   testMode?: boolean
+ * }} [opts]
+ */
 function focusOrLaunchAntigravity({
   settings = DEFAULT_SETTINGS,
-  switcher,
-  spawn,
+  switcher = null,
+  spawn = undefined,
   platform = process.platform,
   testMode = process.env.AGY_DADDY_TEST_MODE === '1'
 } = {}) {
@@ -99,7 +108,7 @@ function focusOrLaunchAntigravity({
   const spawnFn = spawn || cp.spawn;
   const appPath = String(settings?.antigravityAppPath || '/Applications/Antigravity.app').trim() || '/Applications/Antigravity.app';
   const launcherCommand = String(settings?.launcherCommand || '').trim();
-  const cleanEnv = buildCleanLaunchEnv(process.env);
+  const cleanEnv = /** @type {NodeJS.ProcessEnv} */ (buildCleanLaunchEnv(process.env));
   const guiRunning = Boolean(switcher?.getActiveGuiProcesses?.().length > 0);
 
   try {
