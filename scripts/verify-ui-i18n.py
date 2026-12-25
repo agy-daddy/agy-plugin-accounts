@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Reproducible Tier 1 Playwright visual verification for agy-plugin-accounts i18n.
+"""Reproducible Tier 1 Playwright visual verification for agy-plugin-accounts.
 
-Simulates the real agy-daddy-host isolated-runtime contract:
-- `ctx.state.get('state:host.locale@1')` returns a Promise
-- `ctx.topbar.registerPopover` returns `{ toggle, dispose }` only (no `setTitle`)
-- Language switching via `state:host.locale@1` disposes and re-registers the popover
+Verifies:
+- Dual-app overview (Antigravity GUI + agy CLI) and simultaneous multi-account list
+- Topbar capsule click toggle and simulated /panel-events wakeup (settings / tray)
+- Per-app switching confirmations and localized error feedback
+- Filter switching (All / GUI / CLI)
+- zh-CN / en and light / dark theme rendering with zero page errors and zero overflow
 """
 
 import argparse
@@ -36,7 +38,9 @@ def build_harness_html() -> str:
     --ag-card: #f6f8fa;
     --ag-text-primary: #1f2328;
     --ag-text-secondary: #57606a;
+    --ag-text-muted: #57606a;
     --ag-bg-card: #f6f8fa;
+    --ag-bg-subcard: rgba(31, 35, 40, 0.04);
     --ag-border-card: rgba(31, 35, 40, 0.14);
     --ag-bg-btn: #ffffff;
     --ag-border-btn: rgba(31, 35, 40, 0.18);
@@ -45,9 +49,11 @@ def build_harness_html() -> str:
     --ag-text-accent: #6d28d9;
     --ag-bg-warn: rgba(245, 158, 11, 0.10);
     --ag-border-warn: rgba(217, 119, 6, 0.45);
+    --ag-text-warn: #b45309;
     --ag-bg-danger: rgba(239, 68, 68, 0.08);
     --ag-border-danger: rgba(220, 38, 38, 0.42);
     --ag-text-danger: #b91c1c;
+    --ag-color-success: #16a34a;
     font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   }}
   [data-theme="dark"] {{
@@ -57,7 +63,9 @@ def build_harness_html() -> str:
     --ag-card: #21262d;
     --ag-text-primary: #ececef;
     --ag-text-secondary: #9ca3af;
+    --ag-text-muted: #9ca3af;
     --ag-bg-card: rgba(255, 255, 255, 0.04);
+    --ag-bg-subcard: rgba(255, 255, 255, 0.04);
     --ag-border-card: rgba(255, 255, 255, 0.12);
     --ag-bg-btn: rgba(255, 255, 255, 0.06);
     --ag-border-btn: rgba(255, 255, 255, 0.16);
@@ -66,9 +74,11 @@ def build_harness_html() -> str:
     --ag-text-accent: #c4b5fd;
     --ag-bg-warn: rgba(245, 158, 11, 0.12);
     --ag-border-warn: rgba(245, 158, 11, 0.45);
+    --ag-text-warn: #fbbf24;
     --ag-bg-danger: rgba(239, 68, 68, 0.12);
     --ag-border-danger: rgba(239, 68, 68, 0.45);
     --ag-text-danger: #fca5a5;
+    --ag-color-success: #4ade80;
   }}
   body {{
     margin: 0;
@@ -79,9 +89,9 @@ def build_harness_html() -> str:
     justify-content: center;
   }}
   .shell {{
-    width: 380px;
+    width: 408px;
     border: 1px solid var(--ag-border);
-    border-radius: 12px;
+    border-radius: 14px;
     background: var(--ag-bg);
     box-shadow: 0 8px 28px rgba(0, 0, 0, 0.18);
     overflow: hidden;
@@ -97,15 +107,23 @@ def build_harness_html() -> str:
     font-weight: 600;
   }}
   .badge {{
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
     padding: 3px 9px;
     border-radius: 999px;
     border: 1px solid var(--ag-border);
     font-size: 11px;
     font-weight: 500;
+    color: var(--ag-text-primary);
     background: var(--ag-bg);
+    cursor: pointer;
   }}
   .body {{
     padding: 12px 14px;
+  }}
+  .body[hidden] {{
+    display: none;
   }}
 </style>
 </head>
@@ -113,9 +131,9 @@ def build_harness_html() -> str:
   <div class="shell">
     <div class="topbar">
       <span id="popover-title"></span>
-      <span id="topbar-badge" class="badge"></span>
+      <button id="topbar-badge" type="button" class="badge"></button>
     </div>
-    <div id="popover-host" class="body"></div>
+    <div id="popover-host" class="body" hidden></div>
   </div>
 <script>
 const __modules = {{}};
@@ -144,27 +162,63 @@ __define('renderer', function(module, exports) {{
 
 const renderer = __modules['renderer'];
 const hostEl = document.getElementById('popover-host');
+const badgeEl = document.getElementById('topbar-badge');
 const shadow = hostEl.attachShadow({{ mode: 'open' }});
 let bodySlot = document.createElement('div');
 shadow.appendChild(bodySlot);
 
 const localeSubs = new Set();
 let currentLocale = 'zh-CN';
+let popoverOnToggle = null;
+let panelSeq = 0;
+let resolvePanelWaiter = null;
 
 const mockState = {{
   supported: true,
   platform: 'darwin',
   isRemoteSsh: false,
-  activeSession: {{ authenticated: true, email: 'alice@example.com', tier: 'PRO' }},
+  officialSlotExists: true,
+  activeSession: {{ authenticated: true, email: 'bob@example.com', tier: 'PRO' }},
   sessionDiagnostic: null,
   accounts: [
-    {{ id: 'acc_1', slotId: 'slot_1', email: 'alice@example.com', label: 'Alice (Work)', vaultExists: true, isActive: true }},
-    {{ id: 'acc_2', slotId: 'slot_2', email: 'bob@example.com', label: 'Bob (Personal)', vaultExists: true, isActive: false }}
+    {{ id: 'cli_1', slotId: 'slot_c1', email: 'alice@example.com', label: 'Alice Work', tier: 'PRO', vaultExists: true, isActive: false }},
+    {{ id: 'cli_2', slotId: 'slot_c2', email: 'bob@example.com', label: 'Bob Personal', tier: 'PRO', vaultExists: true, isActive: true }},
+    {{ id: 'cli_3', slotId: 'slot_c3', email: 'carol@example.com', label: 'Carol CLI', tier: 'STANDARD', vaultExists: true, isActive: false }}
   ],
-  activeAccountId: 'acc_1',
+  cli: {{
+    officialSlotExists: true,
+    activeSession: {{ authenticated: true, email: 'bob@example.com', tier: 'PRO' }},
+    sessionDiagnostic: null,
+    accounts: [
+      {{ id: 'cli_1', slotId: 'slot_c1', email: 'alice@example.com', label: 'Alice Work', tier: 'PRO', vaultExists: true, isActive: false }},
+      {{ id: 'cli_2', slotId: 'slot_c2', email: 'bob@example.com', label: 'Bob Personal', tier: 'PRO', vaultExists: true, isActive: true }},
+      {{ id: 'cli_3', slotId: 'slot_c3', email: 'carol@example.com', label: 'Carol CLI', tier: 'STANDARD', vaultExists: true, isActive: false }}
+    ],
+    activeAccountId: 'cli_2'
+  }},
+  gui: {{
+    dbExists: true,
+    activeSession: {{ authenticated: true, email: 'alice@example.com', name: 'Alice Work', tier: 'PRO', hasAuthToken: true }},
+    accounts: [
+      {{ id: 'gui_1', slotId: 'slot_g1', email: 'alice@example.com', label: 'Alice Work', tier: 'PRO', vaultExists: true, isActive: true }},
+      {{ id: 'gui_2', slotId: 'slot_g2', email: 'bob@example.com', label: 'Bob Personal', tier: 'PRO', vaultExists: true, isActive: false }},
+      {{ id: 'gui_4', slotId: 'slot_g4', email: 'dave@example.com', label: 'Dave GUI', tier: 'STANDARD', vaultExists: true, isActive: false }}
+    ],
+    activeAccountId: 'gui_1'
+  }},
   activeCliCount: 1,
-  lastSwitchResult: null
+  activeGuiCount: 1,
+  addingAccount: false,
+  lastSwitchResult: null,
+  panelOpenSeq: 0,
+  pendingPanelRequest: null
 }};
+
+function setPopoverOpen(open) {{
+  hostEl.hidden = !open;
+  if (typeof popoverOnToggle === 'function') popoverOnToggle(open);
+  return open;
+}}
 
 const ctx = {{
   styles: {{
@@ -180,7 +234,6 @@ const ctx = {{
     onChange: () => () => {{}}
   }},
   state: {{
-    // Match real isolated-runtime Promise behavior
     get: (k) => Promise.resolve(k === 'state:host.locale@1' ? {{ locale: currentLocale }} : null),
     subscribe: (k, fn) => {{
       if (k === 'state:host.locale@1') localeSubs.add(fn);
@@ -189,19 +242,26 @@ const ctx = {{
   }},
   topbar: {{
     registerUnit(def) {{
-      document.getElementById('topbar-badge').textContent = def.label;
+      badgeEl.textContent = def.badge ? `${{def.label}} (${{def.badge}})` : def.label;
+      badgeEl.title = def.title || '';
+      badgeEl.onclick = () => def.onClick && def.onClick();
       return () => {{}};
     }},
     async updateUnit(_id, patch) {{
-      if (patch.label !== undefined) document.getElementById('topbar-badge').textContent = patch.label;
+      const lbl = patch.label ?? '';
+      badgeEl.textContent = patch.badge ? `${{lbl}} (${{patch.badge}})` : lbl;
+      if (patch.title) badgeEl.title = patch.title;
     }},
-    // Real host contract: returns {{ toggle, dispose }} only (no setTitle)
     registerPopover(def) {{
       document.getElementById('popover-title').textContent = def.title;
+      popoverOnToggle = def.onToggle || null;
       bodySlot.innerHTML = '';
       def.render(bodySlot);
       return {{
-        toggle() {{}},
+        toggle(force) {{
+          const next = typeof force === 'boolean' ? force : hostEl.hidden;
+          return setPopoverOpen(next);
+        }},
         dispose() {{
           bodySlot.innerHTML = '';
           document.getElementById('popover-title').textContent = '';
@@ -210,8 +270,16 @@ const ctx = {{
     }}
   }},
   bridge: {{
-    async post(route) {{
-      if (route === '/state') return mockState;
+    async post(route, payload, opts) {{
+      if (route === '/state') return {{ ...mockState, panelOpenSeq: panelSeq }};
+      if (route === '/panel-events') {{
+        return await new Promise((resolve) => {{
+          if (opts && opts.signal) {{
+            opts.signal.addEventListener('abort', () => resolve({{ ok: true, channel: 'accounts-panel-events', closed: true }}));
+          }}
+          resolvePanelWaiter = resolve;
+        }});
+      }}
       if (route === '/add-new-account') {{
         if (window.__addResolveMode === 'pending') {{
           return await new Promise((resolve) => {{
@@ -219,17 +287,19 @@ const ctx = {{
           }});
         }}
         const newAcc = {{
-          id: 'acc_3',
-          slotId: 'slot_3',
-          email: 'carol@example.com',
-          label: 'carol@example.com',
+          id: 'cli_5',
+          slotId: 'slot_c5',
+          email: 'eve@example.com',
+          label: 'Eve CLI',
+          tier: 'STANDARD',
           vaultExists: true,
           isActive: false
         }};
-        if (!mockState.accounts.some((a) => a.email === 'carol@example.com')) {{
+        if (!mockState.cli.accounts.some((a) => a.email === 'eve@example.com')) {{
+          mockState.cli.accounts.push(newAcc);
           mockState.accounts.push(newAcc);
         }}
-        return {{ ok: true, mode: 'add-new', account: newAcc }};
+        return {{ ok: true, mode: 'add-new', pool: 'cli', account: newAcc }};
       }}
       if (route === '/add-cancel') {{
         if (window.__resolveAdd) {{
@@ -239,6 +309,9 @@ const ctx = {{
         return {{ ok: true, code: 'ADD_ACCOUNT_CANCELLED' }};
       }}
       if (route === '/switch-account') {{
+        if (payload && payload.pool === 'gui') {{
+          return {{ ok: true, mode: 'gui-switch', pool: 'gui', targetEmail: 'bob@example.com', relaunched: true }};
+        }}
         return {{
           ok: false,
           code: 'ACTIVE_CLI_PROCESS',
@@ -261,42 +334,50 @@ window.__setLocale = (loc) => {{
 window.__setTheme = (theme) => {{
   document.body.setAttribute('data-theme', theme);
 }};
+window.__triggerExternalOpen = async (source) => {{
+  panelSeq += 1;
+  const req = {{ seq: panelSeq, source, pool: null, at: Date.now() }};
+  if (resolvePanelWaiter) {{
+    const fn = resolvePanelWaiter;
+    resolvePanelWaiter = null;
+    fn({{ ok: true, channel: 'accounts-panel-events', seq: panelSeq, request: req, state: mockState }});
+  }}
+  await new Promise((r) => setTimeout(r, 80));
+}};
 window.__triggerCliBlock = async () => {{
-  const btns = Array.from(shadow.querySelectorAll('button'));
-  const sw = btns.find((b) => !b.disabled && (b.textContent === '切换' || b.textContent === 'Switch'));
+  const sw = shadow.querySelector('[data-account-email="alice@example.com"] [data-action="switch-cli"]');
   if (sw) sw.click();
-  await new Promise((r) => setTimeout(r, 30));
-  const btns2 = Array.from(shadow.querySelectorAll('button'));
-  const ok = btns2.find((b) => b.textContent === '确认冷切换' || b.textContent === 'Confirm Cold Switch');
+  await new Promise((r) => setTimeout(r, 40));
+  const ok = shadow.querySelector('[data-action="confirm-switch-cli"]');
   if (ok) ok.click();
-  await new Promise((r) => setTimeout(r, 50));
+  await new Promise((r) => setTimeout(r, 60));
 }};
 window.__triggerAddInProgress = async () => {{
   window.__addResolveMode = 'pending';
-  const btns = Array.from(shadow.querySelectorAll('button'));
-  const add = btns.find((b) => !b.disabled && (b.textContent === '添加新账号' || b.textContent === 'Add New Account'));
+  const add = shadow.querySelector('[data-action="add-cli"]');
   if (add) add.click();
   await new Promise((r) => setTimeout(r, 60));
 }};
 window.__finishAddSuccess = async () => {{
   if (window.__resolveAdd) {{
     const newAcc = {{
-      id: 'acc_3',
-      slotId: 'slot_3',
-      email: 'carol@example.com',
-      label: 'carol@example.com',
+      id: 'cli_5',
+      slotId: 'slot_c5',
+      email: 'eve@example.com',
+      label: 'Eve CLI',
+      tier: 'STANDARD',
       vaultExists: true,
       isActive: false
     }};
-    if (!mockState.accounts.some((a) => a.email === 'carol@example.com')) {{
+    if (!mockState.cli.accounts.some((a) => a.email === 'eve@example.com')) {{
+      mockState.cli.accounts.push(newAcc);
       mockState.accounts.push(newAcc);
     }}
-    window.__resolveAdd({{ ok: true, mode: 'add-new', account: newAcc }});
+    window.__resolveAdd({{ ok: true, mode: 'add-new', pool: 'cli', account: newAcc }});
     window.__resolveAdd = null;
   }} else {{
     window.__addResolveMode = 'success';
-    const btns = Array.from(shadow.querySelectorAll('button'));
-    const add = btns.find((b) => !b.disabled && (b.textContent === '添加新账号' || b.textContent === 'Add New Account'));
+    const add = shadow.querySelector('[data-action="add-cli"]');
     if (add) add.click();
   }}
   await new Promise((r) => setTimeout(r, 80));
@@ -312,7 +393,8 @@ window.__mountReady = renderer.mount(ctx);
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--out-dir', default=str(REPO_DIR / 'tmp-screenshots'))
-    parser.add_argument('--scenario', choices=['cli-block', 'add-account', 'all'], default='cli-block')
+    parser.add_argument('--scenario', choices=['dual-overview', 'cli-block', 'add-account', 'all'], default='all')
+    parser.add_argument('--executable-path', default=None)
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -325,20 +407,50 @@ def main() -> None:
         html_path.write_text(html, 'utf-8')
 
         with sync_playwright() as p:
-            browser = p.chromium.launch()
-            page = browser.new_page(viewport={'width': 440, 'height': 620}, device_scale_factor=2)
+            launch_kwargs = {'executable_path': args.executable_path} if args.executable_path else {}
+            browser = p.chromium.launch(**launch_kwargs)
+            page = browser.new_page(viewport={'width': 480, 'height': 760}, device_scale_factor=2)
             page_errors = []
             page.on('pageerror', lambda err: page_errors.append(str(err)))
             page.goto(html_path.as_uri())
             page.evaluate('window.__mountReady')
             page.wait_for_timeout(120)
 
-            scenarios = ['cli-block', 'add-in-progress', 'add-success'] if args.scenario == 'all' else (
-                ['add-in-progress', 'add-success'] if args.scenario == 'add-account' else ['cli-block']
-            )
+            # Verify topbar badge click opens and closes panel
+            page.locator('#topbar-badge').click()
+            page.wait_for_timeout(80)
+            assert page.evaluate('document.getElementById("popover-host").hidden === false'), 'Topbar badge did not open panel'
+            page.locator('#topbar-badge').click()
+            page.wait_for_timeout(60)
+            assert page.evaluate('document.getElementById("popover-host").hidden === true'), 'Topbar badge did not close panel'
+
+            # Verify external settings / tray wakeup opens the exact same panel
+            page.evaluate('window.__triggerExternalOpen("settings")')
+            assert page.evaluate('document.getElementById("popover-host").hidden === false'), 'Settings signal did not open panel'
+            page.locator('#topbar-badge').click()
+            page.wait_for_timeout(60)
+            page.evaluate('window.__triggerExternalOpen("tray")')
+            assert page.evaluate('document.getElementById("popover-host").hidden === false'), 'Tray signal did not open panel'
+
+            if args.scenario == 'all':
+                scenarios = ['dual-overview', 'cli-block', 'add-in-progress', 'add-success']
+            elif args.scenario == 'add-account':
+                scenarios = ['add-in-progress', 'add-success']
+            else:
+                scenarios = [args.scenario]
 
             for sc in scenarios:
-                if sc == 'cli-block':
+                if sc == 'dual-overview':
+                    # Verify filtering works and revert to All
+                    assert page.evaluate('document.getElementById("popover-host").shadowRoot.querySelectorAll("[data-account-email]").length') == 4
+                    page.evaluate('document.getElementById("popover-host").shadowRoot.querySelector("[data-filter=\\"gui\\"]").click()')
+                    page.wait_for_timeout(40)
+                    assert page.evaluate('document.getElementById("popover-host").shadowRoot.querySelectorAll("[data-account-email]").length') == 3
+                    page.evaluate('document.getElementById("popover-host").shadowRoot.querySelector("[data-filter=\\"cli\\"]").click()')
+                    page.wait_for_timeout(40)
+                    assert page.evaluate('document.getElementById("popover-host").shadowRoot.querySelectorAll("[data-account-email]").length') == 3
+                    page.evaluate('document.getElementById("popover-host").shadowRoot.querySelector("[data-filter=\\"all\\"]").click()')
+                elif sc == 'cli-block':
                     page.evaluate('window.__triggerCliBlock()')
                 elif sc == 'add-in-progress':
                     page.evaluate('window.__triggerAddInProgress()')
@@ -352,44 +464,51 @@ def main() -> None:
                     for theme in ['light', 'dark']:
                         page.evaluate(f'window.__setTheme({json.dumps(theme)})')
                         page.wait_for_timeout(80)
-                        prefix = 'accounts' if sc == 'cli-block' else f'accounts-{sc}'
-                        shot = out_dir / f'{prefix}-{loc}-{theme}.png'
+                        shot = out_dir / f'accounts-{sc}-{loc}-{theme}.png'
                         page.locator('.shell').screenshot(path=str(shot))
-                        text = page.evaluate("""() => ({
-                          title: document.getElementById('popover-title').textContent,
-                          badge: document.getElementById('topbar-badge').textContent,
-                          body: document.getElementById('popover-host').shadowRoot.textContent
-                        })""")
+                        metrics = page.evaluate("""() => {
+                          const sr = document.getElementById('popover-host').shadowRoot;
+                          const root = sr.querySelector('.agy-acc-root');
+                          return {
+                            title: document.getElementById('popover-title').textContent,
+                            badge: document.getElementById('topbar-badge').textContent,
+                            body: sr.textContent,
+                            overflowX: root ? (root.scrollWidth - root.clientWidth) : 0
+                          };
+                        }""")
+                        assert metrics['overflowX'] <= 2, f'Horizontal overflow {metrics["overflowX"]}px in {sc}/{loc}/{theme}'
                         if loc == 'zh-CN':
-                            assert '多账号冷切换' in text['title'], text['title']
+                            assert '多账号管理' in metrics['title'], metrics['title']
+                            assert '各应用当前账户' in metrics['body'], metrics['body']
                             if sc == 'cli-block':
-                                assert '检测到 1 个正在运行的 agy CLI 进程' in text['body'], text['body']
-                                assert 'Detected 1 running agy CLI process' not in text['body'], text['body']
+                                assert '检测到 1 个正在运行的 agy CLI 进程' in metrics['body'], metrics['body']
                             elif sc == 'add-in-progress':
-                                assert '等待浏览器完成 Google 授权' in text['body'], text['body']
-                                assert '取消认证' in text['body'], text['body']
+                                assert '等待浏览器完成 Google 授权' in metrics['body'], metrics['body']
+                                assert '取消认证' in metrics['body'], metrics['body']
                             elif sc == 'add-success':
-                                assert 'carol@example.com' in text['body'], text['body']
-                                assert '点击「切换」即可生效' in text['body'], text['body']
+                                assert 'eve@example.com' in metrics['body'], metrics['body']
+                                assert '点击「切换」即可生效' in metrics['body'], metrics['body']
                         else:
-                            assert 'Multi-Account Cold Switcher' in text['title'], text['title']
+                            assert 'Multi-Account Manager' in metrics['title'], metrics['title']
+                            assert 'Active Accounts by App' in metrics['body'], metrics['body']
                             if sc == 'cli-block':
-                                assert 'Detected 1 running agy CLI process(es)' in text['body'], text['body']
+                                assert 'Detected 1 running agy CLI process(es)' in metrics['body'], metrics['body']
                             elif sc == 'add-in-progress':
-                                assert 'Waiting for browser Google sign-in' in text['body'], text['body']
-                                assert 'Cancel Sign-In' in text['body'], text['body']
+                                assert 'Waiting for browser Google sign-in' in metrics['body'], metrics['body']
+                                assert 'Cancel Sign-In' in metrics['body'], metrics['body']
                             elif sc == 'add-success':
-                                assert 'carol@example.com' in text['body'], text['body']
-                                assert 'Click Switch to activate it' in text['body'], text['body']
-                            assert not re.search(r'[\u4e00-\u9fff]', text['title'] + text['body']), text
-                        assert not re.search(r'\{[a-zA-Z0-9_]+\}', text['body']), text['body']
+                                assert 'eve@example.com' in metrics['body'], metrics['body']
+                                assert 'Click Switch to activate it' in metrics['body'], metrics['body']
+                            assert not re.search(r'[\u4e00-\u9fff]', metrics['title'] + metrics['body']), metrics
+                        assert not re.search(r'\{[a-zA-Z0-9_]+\}', metrics['body']), metrics['body']
                         results.append({
                             'scenario': sc,
                             'locale': loc,
                             'theme': theme,
                             'screenshot': str(shot),
-                            'title': text['title'],
-                            'badge': text['badge']
+                            'title': metrics['title'],
+                            'badge': metrics['badge'],
+                            'overflowX': metrics['overflowX']
                         })
 
             browser.close()

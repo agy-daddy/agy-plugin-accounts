@@ -83,6 +83,7 @@ function buildTrayMenuDef(state, handlers = {}, options = {}) {
     ? gui.activeSession.email
     : t(locale, 'tray.unauthenticated');
 
+  const onOpenPanel = handlers.onOpenPanel || (() => {});
   const onSaveCurrent = handlers.onSaveCurrent || (() => {});
   const onSwitchAccount = handlers.onSwitchAccount || (() => {});
   const onAddNewAccount = handlers.onAddNewAccount || (() => {});
@@ -188,6 +189,16 @@ function buildTrayMenuDef(state, handlers = {}, options = {}) {
         label: t(locale, 'tray.statusGui', { status: guiEmail })
       },
       { id: 'sep-status', type: 'separator', order: 300 },
+      {
+        id: 'open-panel',
+        type: 'normal',
+        order: 350,
+        label: t(locale, 'tray.openPanel'),
+        onClick: () => {
+          void Promise.resolve(onOpenPanel({ source: 'tray' })).catch(() => {});
+        }
+      },
+      { id: 'sep-panel', type: 'separator', order: 375 },
       {
         id: 'cli-menu',
         type: 'submenu',

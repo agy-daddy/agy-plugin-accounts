@@ -15,6 +15,7 @@ const {
   formatDiagnostic
 } = require('../src/i18n');
 const { buildTrayMenuDef } = require('../src/tray-menu');
+const renderer = require('../src/renderer');
 
 const PLUGIN_ROOT = path.resolve(__dirname, '..');
 const HAS_CJK_RE = /[\u4e00-\u9fff]/;
@@ -36,8 +37,15 @@ function createFakeDom() {
       type: '',
       value: '',
       disabled: false,
+      attributes: {},
       children: [],
       listeners: {},
+      setAttribute(k, v) {
+        this.attributes[k] = String(v);
+      },
+      getAttribute(k) {
+        return Object.prototype.hasOwnProperty.call(this.attributes, k) ? this.attributes[k] : null;
+      },
       appendChild(child) {
         this.children.push(child);
         return child;
@@ -85,7 +93,7 @@ test('locales/zh-CN.json and locales/en.json have 100% key parity, non-empty val
   const zhKeys = Object.keys(LOCALE_ZH_CN).sort();
   const enKeys = Object.keys(LOCALE_EN).sort();
   assert.deepEqual(enKeys, zhKeys, 'zh-CN and en dictionaries must have identical key sets');
-  assert.ok(zhKeys.length >= 45, `Expected comprehensive dictionary, got ${zhKeys.length} keys`);
+  assert.ok(zhKeys.length >= 80, `Expected comprehensive dictionary, got ${zhKeys.length} keys`);
 
   for (const key of zhKeys) {
     assert.equal(typeof LOCALE_ZH_CN[key], 'string');
@@ -106,12 +114,18 @@ test('locales/zh-CN.json and locales/en.json have 100% key parity, non-empty val
   assert.ok(manifest.description['zh-CN'] && manifest.description.en);
   for (const cmd of manifest.contributes.commands) {
     assert.ok(cmd.title['zh-CN'] && cmd.title.en, `Command ${cmd.id} missing locale title`);
+    assert.equal(HAS_CJK_RE.test(cmd.title.en), false, `Command ${cmd.id} en title leaked CJK`);
   }
   const schema = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'settings.schema.json'), 'utf8'));
   assert.ok(schema.title['zh-CN'] && schema.title.en);
   for (const f of schema.fields) {
     assert.ok(f.label['zh-CN'] && f.label.en, `Field ${f.key} missing locale label`);
     assert.ok(f.description['zh-CN'] && f.description.en, `Field ${f.key} missing locale description`);
+    assert.equal(HAS_CJK_RE.test(f.label.en), false, `Field ${f.key} en label leaked CJK`);
+  }
+  for (const act of schema.actions || []) {
+    assert.ok(act.label['zh-CN'] && act.label.en, `Action ${act.id} missing locale label`);
+    assert.equal(HAS_CJK_RE.test(act.label.en), false, `Action ${act.id} en label leaked CJK`);
   }
 });
 
@@ -165,7 +179,6 @@ test('all backend error codes and diagnostic codes render cleanly in both zh-CN 
     assert.equal(HAS_CJK_RE.test(en), false, `en error for ${code} must not contain CJK: ${en}`);
   }
 
-  // Verify specific count interpolation for ACTIVE_CLI_PROCESS
   assert.match(formatErrorCode('zh-CN', 'ACTIVE_CLI_PROCESS', { count: 1 }), /1 个正在运行的 agy CLI 进程/);
   assert.match(formatErrorCode('en', 'ACTIVE_CLI_PROCESS', { count: 1 }), /Detected 1 running agy CLI process/);
 
@@ -188,7 +201,7 @@ test('all backend error codes and diagnostic codes render cleanly in both zh-CN 
   }
 });
 
-test('tray menu dynamically renders zh-CN and en labels without CJK leaks', () => {
+test('tray menu dynamically renders zh-CN and en labels including open-panel without CJK leaks', () => {
   const mockState = {
     cli: {
       activeSession: { authenticated: true, email: 'alice@example.com' },
@@ -207,15 +220,164 @@ test('tray menu dynamically renders zh-CN and en labels without CJK leaks', () =
 
   const zhDef = buildTrayMenuDef(mockState, {}, { locale: 'zh-CN' });
   assert.equal(zhDef.label, LOCALE_ZH_CN['tray.root']);
-  assert.match(zhDef.submenu[0].label, /CLI 当前: alice@example\.com/);
-  assert.match(zhDef.submenu[1].label, /GUI 当前: bob@example\.com/);
-  assert.match(zhDef.submenu[3].label, /CLI 账号列表 \(1\)/);
-  assert.match(zhDef.submenu[4].label, /GUI 账号列表 \(1\)/);
+  assert.match(zhDef.submenu.find((i) => i.id === 'status-cli').label, /CLI 当前: alice@example\.com/);
+  assert.match(zhDef.submenu.find((i) => i.id === 'status-gui').label, /GUI 当前: bob@example\.com/);
+  assert.equal(zhDef.submenu.find((i) => i.id === 'open-panel').label, LOCALE_ZH_CN['tray.openPanel']);
+  assert.match(zhDef.submenu.find((i) => i.id === 'cli-menu').label, /CLI 账号列表 \(1\)/);
+  assert.match(zhDef.submenu.find((i) => i.id === 'gui-menu').label, /GUI 账号列表 \(1\)/);
 
   const enDef = buildTrayMenuDef(mockState, {}, { locale: 'en' });
   assert.equal(enDef.label, LOCALE_EN['tray.root']);
+  assert.equal(enDef.submenu.find((i) => i.id === 'open-panel').label, LOCALE_EN['tray.openPanel']);
   const collectLabels = (node) => [node.label, ...(node.submenu || []).flatMap(collectLabels)].filter(Boolean);
   for (const lbl of collectLabels(enDef)) {
     assert.equal(HAS_CJK_RE.test(lbl), false, `English tray label leaked CJK: ${lbl}`);
+  }
+});
+
+test('renderer displays dual-app overview, multiple accounts, localized per-app confirms, and keeps popover open across locale switches', async () => {
+  const doc = createFakeDom();
+  const bodyEl = doc.createElement('div');
+  const localeSubs = new Set();
+  const eventSubs = new Map();
+  let popoverTitle = '';
+  let reopenCount = 0;
+  let popoverOpen = false;
+  let lastOnToggle = null;
+
+  const mockState = {
+    supported: true,
+    platform: 'darwin',
+    isRemoteSsh: false,
+    activeSession: { authenticated: true, email: 'alice@example.com', tier: 'PRO' },
+    sessionDiagnostic: null,
+    accounts: [
+      { id: 'cli_1', slotId: 's_c1', email: 'alice@example.com', label: 'Alice Work', tier: 'PRO', vaultExists: true, isActive: true },
+      { id: 'cli_2', slotId: 's_c2', email: 'bob@example.com', label: 'Bob Home', tier: 'STANDARD', vaultExists: true, isActive: false }
+    ],
+    cli: {
+      officialSlotExists: true,
+      activeSession: { authenticated: true, email: 'alice@example.com', tier: 'PRO' },
+      sessionDiagnostic: null,
+      accounts: [
+        { id: 'cli_1', slotId: 's_c1', email: 'alice@example.com', label: 'Alice Work', tier: 'PRO', vaultExists: true, isActive: true },
+        { id: 'cli_2', slotId: 's_c2', email: 'bob@example.com', label: 'Bob Home', tier: 'STANDARD', vaultExists: true, isActive: false }
+      ],
+      activeAccountId: 'cli_1'
+    },
+    gui: {
+      dbExists: true,
+      activeSession: { authenticated: true, email: 'bob@example.com', name: 'Bob Home', tier: 'STANDARD' },
+      accounts: [
+        { id: 'gui_1', slotId: 's_g1', email: 'alice@example.com', label: 'Alice Work', tier: 'PRO', vaultExists: true, isActive: false },
+        { id: 'gui_2', slotId: 's_g2', email: 'bob@example.com', label: 'Bob Home', tier: 'STANDARD', vaultExists: true, isActive: true }
+      ],
+      activeAccountId: 'gui_2'
+    },
+    activeCliCount: 1,
+    activeGuiCount: 1,
+    addingAccount: false,
+    lastSwitchResult: null
+  };
+
+  const ctx = {
+    styles: { inject: () => () => {} },
+    settings: { get: () => ({ showTopbarBadge: true }), onChange: () => () => {} },
+    state: {
+      get: (k) => Promise.resolve(k === 'state:host.locale@1' ? { locale: 'zh-CN' } : null),
+      subscribe: (k, fn) => {
+        if (k === 'state:host.locale@1') localeSubs.add(fn);
+        return () => localeSubs.delete(fn);
+      }
+    },
+    events: {
+      on: (topic, fn) => {
+        if (!eventSubs.has(topic)) eventSubs.set(topic, new Set());
+        eventSubs.get(topic).add(fn);
+        return () => eventSubs.get(topic)?.delete(fn);
+      }
+    },
+    topbar: {
+      registerUnit: () => () => {},
+      updateUnit: async () => ({ ok: true }),
+      registerPopover(def) {
+        popoverTitle = def.title;
+        lastOnToggle = def.onToggle || null;
+        def.render(bodyEl);
+        return {
+          toggle(force) {
+            popoverOpen = typeof force === 'boolean' ? force : !popoverOpen;
+            if (popoverOpen) reopenCount += 1;
+            if (lastOnToggle) lastOnToggle(popoverOpen);
+            return popoverOpen;
+          },
+          dispose() {}
+        };
+      }
+    },
+    bridge: {
+      async post(route) {
+        if (route === '/state') return mockState;
+        if (route === '/panel-events') return { ok: true, closed: true };
+        if (route === '/switch-account') {
+          return {
+            ok: false,
+            code: 'ACTIVE_CLI_PROCESS',
+            count: 1,
+            pids: [999],
+            error: 'Detected 1 running agy CLI process(es).'
+          };
+        }
+        return { ok: true };
+      }
+    }
+  };
+
+  await renderer.mount(ctx);
+  try {
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(popoverTitle, LOCALE_ZH_CN['panel.title']);
+
+    // Open via accounts:open-panel@1 event
+    for (const fn of eventSubs.get('accounts:open-panel@1') || []) {
+      fn({ seq: 1, source: 'settings' });
+    }
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(popoverOpen, true);
+
+    const zhText = bodyEl.innerText;
+    assert.match(zhText, /各应用当前账户/);
+    assert.match(zhText, /alice@example\.com/);
+    assert.match(zhText, /bob@example\.com/);
+
+    // Trigger CLI switch confirm -> ACTIVE_CLI_PROCESS localized error
+    const swCliBtn = bodyEl.findAll((n) => n.getAttribute('data-action') === 'switch-cli')[0];
+    assert.ok(swCliBtn);
+    swCliBtn.click();
+    const confirmCliBtn = bodyEl.findAll((n) => n.getAttribute('data-action') === 'confirm-switch-cli')[0];
+    assert.ok(confirmCliBtn);
+    confirmCliBtn.click();
+    await new Promise((r) => setTimeout(r, 30));
+    assert.match(bodyEl.innerText, /检测到 1 个正在运行的 agy CLI 进程/);
+
+    // Switch locale to English while popover is open -> stays open & zero CJK leak
+    const opensBefore = reopenCount;
+    for (const fn of localeSubs) fn({ locale: 'en' });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(popoverTitle, LOCALE_EN['panel.title']);
+    assert.equal(popoverOpen, true);
+    assert.ok(reopenCount > opensBefore, 'Popover must reopen when locale changes while open');
+    const enText = bodyEl.innerText;
+    assert.match(enText, /Active Accounts by App/);
+    assert.match(enText, /Detected 1 running agy CLI process/);
+    assert.equal(HAS_CJK_RE.test(enText), false, `English renderer text leaked CJK: ${enText}`);
+    assert.equal(/\{[a-zA-Z0-9_]+\}/.test(enText), false, `Unreplaced placeholder in en renderer: ${enText}`);
+
+    // Verify pure helper merges dual-pool accounts cleanly
+    const merged = renderer.buildUnifiedAccountEntries(mockState);
+    assert.equal(merged.length, 2);
+    assert.ok(merged.every((e) => e.gui && e.cli));
+  } finally {
+    renderer.dispose();
   }
 });

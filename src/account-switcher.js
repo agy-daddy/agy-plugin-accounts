@@ -205,7 +205,7 @@ function createAccountSwitcher(options = {}) {
       enrichedCliAccounts.push({
         ...acc,
         vaultExists: Boolean(vaultProbe?.exists),
-        isActive: Boolean(cliActiveEmail && acc.email === cliActiveEmail)
+        isActive: Boolean(cliActiveEmail && normalizeEmail(acc.email) === cliActiveEmail)
       });
     }
 
@@ -218,7 +218,7 @@ function createAccountSwitcher(options = {}) {
       enrichedGuiAccounts.push({
         ...acc,
         vaultExists: Boolean(vaultProbe?.exists),
-        isActive: Boolean(guiActiveEmail && acc.email === guiActiveEmail)
+        isActive: Boolean(guiActiveEmail && normalizeEmail(acc.email) === guiActiveEmail)
       });
     }
 
@@ -319,7 +319,9 @@ function createAccountSwitcher(options = {}) {
       };
     }
 
-    const slotId = makeSlotId(resolvedEmail);
+    const meta = readMeta();
+    const existingIdx = meta.gui.accounts.findIndex((a) => normalizeEmail(a.email) === resolvedEmail);
+    const slotId = existingIdx >= 0 ? meta.gui.accounts[existingIdx].slotId : makeSlotId(resolvedEmail);
     const recordLabel =
       (typeof label === 'string' && label.trim()) ||
       snapRes.identity?.name ||
@@ -334,8 +336,6 @@ function createAccountSwitcher(options = {}) {
       return writeRes;
     }
 
-    const meta = readMeta();
-    const existingIdx = meta.gui.accounts.findIndex((a) => a.email === resolvedEmail);
     const now = new Date().toISOString();
     const record = {
       id: existingIdx >= 0 ? meta.gui.accounts[existingIdx].id : `gui_${crypto.randomBytes(6).toString('hex')}`,
@@ -384,6 +384,20 @@ function createAccountSwitcher(options = {}) {
 
     const officialProbe = await keychain.probeOfficialSlot();
     if (!officialProbe.exists) {
+      if (officialProbe.code === 'KEYCHAIN_NO_DEFAULT') {
+        return {
+          ok: false,
+          code: 'KEYCHAIN_NO_DEFAULT',
+          error: 'No default system keychain was found.'
+        };
+      }
+      if (officialProbe.code === 'KEYCHAIN_LOCKED') {
+        return {
+          ok: false,
+          code: 'KEYCHAIN_LOCKED',
+          error: 'System keychain is locked.'
+        };
+      }
       return {
         ok: false,
         code: 'NO_ACTIVE_KEYCHAIN_CREDENTIAL',
@@ -405,7 +419,9 @@ function createAccountSwitcher(options = {}) {
 
     // Only enforce RPC-vs-Keychain match when RPC is actually reachable
     const expectedEmail = settings.verifyIdentityBeforeBackup !== false && rpcEmail ? rpcEmail : null;
-    const slotId = makeSlotId(resolvedEmail);
+    const meta = readMeta();
+    const existingIdx = meta.cli.accounts.findIndex((a) => normalizeEmail(a.email) === resolvedEmail);
+    const slotId = existingIdx >= 0 ? meta.cli.accounts[existingIdx].slotId : makeSlotId(resolvedEmail);
     const backupRes = await keychain.backupOfficialToVault({
       slotId,
       expectedEmail,
@@ -415,8 +431,6 @@ function createAccountSwitcher(options = {}) {
       return backupRes;
     }
 
-    const meta = readMeta();
-    const existingIdx = meta.cli.accounts.findIndex((a) => a.email === resolvedEmail);
     const now = new Date().toISOString();
     const record = {
       id: existingIdx >= 0 ? meta.cli.accounts[existingIdx].id : `acc_${crypto.randomBytes(6).toString('hex')}`,
@@ -440,9 +454,9 @@ function createAccountSwitcher(options = {}) {
   }
 
   /**
-   * @param {{ pool?: 'cli' | 'gui', accountId?: string, label?: string }} opts
+   * @param {{ pool?: 'cli' | 'gui', accountId?: string, label?: string, syncEmail?: boolean }} opts
    */
-  function updateAccountLabel({ pool, accountId, label }) {
+  function updateAccountLabel({ pool, accountId, label, syncEmail = false }) {
     const cleanLabel = typeof label === 'string' ? label.trim() : '';
     if (!cleanLabel) {
       return { ok: false, code: 'INVALID_LABEL', error: 'Label must not be empty' };
@@ -456,12 +470,23 @@ function createAccountSwitcher(options = {}) {
           : meta.cli.accounts.some((a) => a.id === accountId)
             ? meta.cli
             : meta.gui;
+    const otherPool = targetPool === meta.gui ? meta.cli : meta.gui;
 
     const target = targetPool.accounts.find((a) => a.id === accountId);
     if (!target) {
       return { ok: false, code: 'ACCOUNT_NOT_FOUND', error: 'Account not found in Vault' };
     }
     target.label = cleanLabel;
+    if (syncEmail === true) {
+      const targetEmail = normalizeEmail(target.email);
+      if (targetEmail) {
+        for (const other of otherPool.accounts) {
+          if (normalizeEmail(other.email) === targetEmail) {
+            other.label = cleanLabel;
+          }
+        }
+      }
+    }
     writeMeta(meta);
     return { ok: true, account: target };
   }
@@ -664,12 +689,6 @@ function createAccountSwitcher(options = {}) {
       }
     }
 
-    const latestMeta = readMeta();
-    const latestTarget = latestMeta.gui.accounts.find((a) => a.id === target.id) || target;
-    latestTarget.lastSwitchedAt = new Date().toISOString();
-    latestMeta.gui.activeAccountId = target.id;
-    writeMeta(latestMeta);
-
     const pluginDataDir = storage.pluginDir || path.join(homeDir, '.agy-daddy', 'plugins-data', 'community.accounts');
     const job = {
       mode: 'gui-switch',
@@ -699,6 +718,11 @@ function createAccountSwitcher(options = {}) {
       if (!offlineRes.ok) {
         return offlineRes;
       }
+      const latestMeta = readMeta();
+      const latestTarget = latestMeta.gui.accounts.find((a) => a.id === target.id) || target;
+      latestTarget.lastSwitchedAt = new Date().toISOString();
+      latestMeta.gui.activeAccountId = target.id;
+      writeMeta(latestMeta);
       return {
         ok: true,
         mode: 'gui-switch-offline',
@@ -708,6 +732,12 @@ function createAccountSwitcher(options = {}) {
         relaunched: false
       };
     }
+
+    const latestMeta = readMeta();
+    const latestTarget = latestMeta.gui.accounts.find((a) => a.id === target.id) || target;
+    latestTarget.lastSwitchedAt = new Date().toISOString();
+    latestMeta.gui.activeAccountId = target.id;
+    writeMeta(latestMeta);
 
     // Antigravity is running: spawn detached cold-switch helper to stop -> swap -> relaunch
     const jobFile = writeJobFile(job);

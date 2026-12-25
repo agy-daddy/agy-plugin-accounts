@@ -9,10 +9,14 @@ const {
   validateKeychainToken,
   formatInteractiveArg,
   encodeHexSecret,
-  extractEmbeddedIdentity
+  extractEmbeddedIdentity,
+  isPrintableAscii,
+  decodeSecurityPasswordOutput,
+  classifySecurityFailure,
+  parseChunkManifest
 } = require('../src/keychain/macos');
 
-function createMockSecuritySpawn(store = new Map()) {
+function createMockSecuritySpawn(store = new Map(), { maxLineLength = Infinity } = {}) {
   const invocations = [];
   const spawn = (bin, args) => {
     const child = new EventEmitter();
@@ -28,6 +32,12 @@ function createMockSecuritySpawn(store = new Map()) {
     child.stdin.on('end', () => {
       invocations.push({ bin, args, input });
       const line = input.trim().split('\n')[0] || '';
+      if (line.length > maxLineLength) {
+        child.stdout.end();
+        child.stderr.end('security: unknown command\n');
+        child.emit('close', 1);
+        return;
+      }
       const serviceMatch = line.match(/-s\s+"((?:\\.|[^"])*)"/);
       const accountMatch = line.match(/-a\s+"((?:\\.|[^"])*)"/);
       const hexMatch = line.match(/-X\s+([0-9a-fA-F]+)/);
@@ -36,6 +46,13 @@ function createMockSecuritySpawn(store = new Map()) {
       const service = serviceMatch ? unescape(serviceMatch[1]) : '';
       const account = accountMatch ? unescape(accountMatch[1]) : '';
       const key = `${service}\0${account}`;
+
+      if (line.startsWith('default-keychain')) {
+        child.stdout.end('    "/Users/test/Library/Keychains/login.keychain-db"\n');
+        child.stderr.end();
+        child.emit('close', 0);
+        return;
+      }
 
       if (line.startsWith('find-generic-password')) {
         if (!store.has(key)) {
@@ -171,4 +188,253 @@ test('non-darwin platforms explicitly report unsupported without plaintext fallb
     assert.equal(res.ok, false);
     assert.equal(res.code, 'KEYCHAIN_UNSUPPORTED_PLATFORM');
   }
+});
+
+test('macOS keychain adapter transparently gzips and chunks large GUI payloads under 4096-byte security -i limit', async () => {
+  const store = new Map();
+  const mock = createMockSecuritySpawn(store, { maxLineLength: 4096 });
+  const kc = createKeychainAdapter({ platform: 'darwin', spawn: mock.spawn });
+
+  // Build a ~12KB pseudo-random-like JSON payload so gzip output spans multiple chunks
+  let seed = 1337;
+  const randHex = (len) => {
+    let out = '';
+    for (let i = 0; i < len; i += 1) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      out += ((seed >>> 24) & 0xf).toString(16);
+    }
+    return out;
+  };
+  const largePayload = JSON.stringify({
+    version: 1,
+    kind: 'antigravity-gui-snapshot',
+    entries: {
+      'antigravityUnifiedStateSync.oauthToken': `secret_gui_tok_${randHex(6000)}`,
+      'antigravityAuthStatus': JSON.stringify({ email: 'alice@example.com', note: '中文测试', blob: randHex(6000) })
+    }
+  });
+  assert.ok(Buffer.byteLength(largePayload, 'utf8') > 12000);
+
+  const wRes = await kc.writeGuiVaultSlot({
+    slotId: 'slot_gui_large',
+    secret: largePayload,
+    label: 'Alice GUI'
+  });
+  assert.equal(wRes.ok, true);
+
+  for (const inv of mock.invocations) {
+    assert.deepEqual(inv.args, ['-i']);
+    assert.ok(inv.input.trim().split('\n')[0].length <= 4096);
+    assert.equal(inv.input.includes('secret_gui_tok_'), false);
+  }
+
+  const chunkKeysBefore = [...store.keys()].filter((k) => k.includes('#chunk:'));
+  assert.ok(chunkKeysBefore.length >= 2, `expected multiple chunks, got ${chunkKeysBefore.length}`);
+
+  const rRes = await kc.readGuiVaultSlot({ slotId: 'slot_gui_large' });
+  assert.equal(rRes.ok, true);
+  assert.equal(rRes.secret, largePayload);
+
+  // Overwriting with a small payload must remove stale chunks
+  const smallPayload = JSON.stringify({ email: 'alice@example.com', small: true });
+  const wSmall = await kc.writeGuiVaultSlot({
+    slotId: 'slot_gui_large',
+    secret: smallPayload,
+    label: 'Alice GUI'
+  });
+  assert.equal(wSmall.ok, true);
+  assert.equal([...store.keys()].filter((k) => k.includes('#chunk:')).length, 0);
+  const rSmall = await kc.readGuiVaultSlot({ slotId: 'slot_gui_large' });
+  assert.equal(rSmall.ok, true);
+  assert.equal(rSmall.secret, smallPayload);
+
+  // Write large again, verify missing chunk and delete cleanup
+  assert.equal((await kc.writeGuiVaultSlot({ slotId: 'slot_gui_large', secret: largePayload, label: 'Alice GUI' })).ok, true);
+  const firstChunkKey = [...store.keys()].find((k) => k.includes('#chunk:0'));
+  assert.ok(firstChunkKey);
+  const savedChunk = store.get(firstChunkKey);
+
+  // Corrupt checksum path
+  store.set(firstChunkKey, { ...savedChunk, secret: 'AAAA' });
+  const corruptRes = await kc.readGuiVaultSlot({ slotId: 'slot_gui_large' });
+  assert.equal(corruptRes.ok, false);
+  assert.equal(corruptRes.code, 'KEYCHAIN_CHUNK_CORRUPT');
+
+  // Missing chunk path
+  store.delete(firstChunkKey);
+  const missingRes = await kc.readGuiVaultSlot({ slotId: 'slot_gui_large' });
+  assert.equal(missingRes.ok, false);
+  assert.equal(missingRes.code, 'KEYCHAIN_CHUNK_READ_FAILED');
+
+  // Restore chunk then delete slot and confirm all chunks are removed
+  store.set(firstChunkKey, savedChunk);
+  const delRes = await kc.deleteGuiVaultSlot({ slotId: 'slot_gui_large' });
+  assert.equal(delRes.ok, true);
+  assert.equal([...store.keys()].filter((k) => k.includes('slot_gui_large')).length, 0);
+});
+
+test('small non-ASCII UTF-8 and newline GUI payloads stay ASCII-chunked and round-trip cleanly', async () => {
+  const store = new Map();
+  const mock = createMockSecuritySpawn(store, { maxLineLength: 4096 });
+  const kc = createKeychainAdapter({ platform: 'darwin', spawn: mock.spawn });
+
+  const payload = '{"email":"alice@example.com","name":"张三"}\nline2';
+  assert.equal(isPrintableAscii(payload), false);
+
+  const w = await kc.writeGuiVaultSlot({ slotId: 'slot_utf8', secret: payload, label: '张三' });
+  assert.equal(w.ok, true);
+
+  const storedManifest = store.get('agy-daddy-accounts-gui\0slot_utf8')?.secret || '';
+  assert.ok(parseChunkManifest(storedManifest), 'non-ASCII vault payload must use pure-ASCII chunk envelope');
+
+  const r = await kc.readGuiVaultSlot({ slotId: 'slot_utf8' });
+  assert.equal(r.ok, true);
+  assert.equal(r.secret, payload);
+});
+
+test('decodeSecurityPasswordOutput decodes macOS hex-escaped UTF-8 without touching plain strings', () => {
+  const utf8Json = JSON.stringify({ email: 'a@b.com', name: '李四' });
+  const hexEncoded = Buffer.from(utf8Json, 'utf8').toString('hex');
+  assert.equal(decodeSecurityPasswordOutput(hexEncoded), utf8Json);
+  assert.equal(decodeSecurityPasswordOutput('plain-ascii-token-1234'), 'plain-ascii-token-1234');
+  assert.equal(decodeSecurityPasswordOutput('abcdef0123456789'), 'abcdef0123456789');
+});
+
+test('classifySecurityFailure, auto-unlock retry, cancel, and probeUnlockCapabilities behave consistently', async () => {
+  assert.equal(classifySecurityFailure({ code: 36, stderr: 'User interaction is not allowed.' }), 'KEYCHAIN_LOCKED');
+  assert.equal(classifySecurityFailure({ code: 1, stderr: 'A default keychain could not be found.' }), 'KEYCHAIN_NO_DEFAULT');
+  assert.equal(classifySecurityFailure({ code: 44, stderr: 'The specified item could not be found.' }), 'KEYCHAIN_ITEM_NOT_FOUND');
+
+  // Auto-unlock retry succeeds once after KEYCHAIN_LOCKED
+  let locked = true;
+  let unlockCalls = 0;
+  const store = new Map([['agy-daddy-accounts\0slot_locked', { secret: 'tok_after_unlock', label: 'L' }]]);
+  const baseMock = createMockSecuritySpawn(store);
+  const lockingSpawn = (bin, args) => {
+    if (locked) {
+      locked = false;
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => {};
+      child.stdin.on('data', () => {});
+      child.stdin.on('end', () => {
+        child.stdout.end();
+        child.stderr.end('security: SecKeychainSearchCopyNext: User interaction is not allowed.\n');
+        child.emit('close', 36);
+      });
+      return child;
+    }
+    return baseMock.spawn(bin, args);
+  };
+  const kc = createKeychainAdapter({
+    platform: 'darwin',
+    spawn: lockingSpawn,
+    unlockHandler: async () => {
+      unlockCalls += 1;
+      return { ok: true, method: 'biometrics+keychain' };
+    }
+  });
+  const readRes = await kc.readGuiVaultSlot({ slotId: 'slot_locked' }).catch(() => null);
+  assert.equal(unlockCalls, 1);
+  // slot_locked is in CLI service, so probe returns not found after unlock succeeds (not KEYCHAIN_LOCKED)
+  assert.equal(readRes?.code, 'KEYCHAIN_ITEM_NOT_FOUND');
+
+  // Cancelled unlock returns KEYCHAIN_AUTH_CANCELLED
+  const kcCancel = createKeychainAdapter({
+    platform: 'darwin',
+    spawn: () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => {};
+      child.stdin.on('data', () => {});
+      child.stdin.on('end', () => {
+        child.stdout.end();
+        child.stderr.end('security: User interaction is not allowed.\n');
+        child.emit('close', 36);
+      });
+      return child;
+    },
+    unlockHandler: async () => ({ ok: false, code: 'KEYCHAIN_AUTH_CANCELLED', method: 'biometrics' })
+  });
+  const cancelRes = await kcCancel.writeGuiVaultSlot({ slotId: 'slot_c', secret: 'abc', label: 'C' });
+  assert.equal(cancelRes.ok, false);
+  assert.equal(cancelRes.code, 'KEYCHAIN_AUTH_CANCELLED');
+
+  // probeUnlockCapabilities parses bioutil and degrades cleanly over SSH
+  const kcProbe = createKeychainAdapter({
+    platform: 'darwin',
+    env: { PATH: '/usr/bin:/bin' },
+    fs: { existsSync: () => true },
+    spawnSync: () => ({ status: 0, stdout: 'Effective biometrics for unlock: 1\n' }),
+    spawn: () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => {};
+      child.stdin.on('data', () => {});
+      child.stdin.on('end', () => {
+        child.stdout.end('    "/Users/test/Library/Keychains/login.keychain-db"\n');
+        child.stderr.end();
+        child.emit('close', 0);
+      });
+      return child;
+    }
+  });
+  const caps = await kcProbe.probeUnlockCapabilities();
+  assert.equal(caps.touchIdConfigured, true);
+  assert.equal(caps.touchIdPromptSupported, true);
+  assert.equal(caps.interactiveAvailable, true);
+  assert.equal(caps.defaultKeychainPath, '/Users/test/Library/Keychains/login.keychain-db');
+  assert.equal(caps.biometricDirectKeychainUnlock, false);
+
+  const kcSsh = createKeychainAdapter({
+    platform: 'darwin',
+    env: { SSH_CONNECTION: '1.2.3.4 22 5.6.7.8 22' },
+    fs: { existsSync: () => true },
+    spawnSync: () => ({ status: 0, stdout: 'Effective biometrics for unlock: 1\n' }),
+    spawn: baseMock.spawn
+  });
+  const sshCaps = await kcSsh.probeUnlockCapabilities();
+  assert.equal(sshCaps.interactiveAvailable, false);
+  assert.equal(sshCaps.touchIdPromptSupported, false);
+  assert.equal(sshCaps.guiPasswordPromptSupported, false);
+});
+
+test('probeOfficialSlot distinguishes KEYCHAIN_NO_DEFAULT from missing credential', async () => {
+  const spawnWithNoDefault = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {};
+    let input = '';
+    child.stdin.on('data', (c) => { input += String(c); });
+    child.stdin.on('end', () => {
+      if (input.startsWith('default-keychain')) {
+        child.stdout.end();
+        child.stderr.end('security: SecKeychainCopyDefault: A default keychain could not be found.\n');
+        child.emit('close', 1);
+        return;
+      }
+      child.stdout.end();
+      child.stderr.end('security: SecKeychainSearchCopyNext: The specified item could not be found in the keychain.\n');
+      child.emit('close', 44);
+    });
+    return child;
+  };
+  const kcMissingDefault = createKeychainAdapter({ platform: 'darwin', spawn: spawnWithNoDefault });
+  const probeNoDefault = await kcMissingDefault.probeOfficialSlot();
+  assert.equal(probeNoDefault.exists, false);
+  assert.equal(probeNoDefault.code, 'KEYCHAIN_NO_DEFAULT');
+
+  const mockNormal = createMockSecuritySpawn(new Map());
+  const kcNormal = createKeychainAdapter({ platform: 'darwin', spawn: mockNormal.spawn });
+  const probeMissing = await kcNormal.probeOfficialSlot();
+  assert.equal(probeMissing.exists, false);
+  assert.equal(probeMissing.code, undefined);
 });

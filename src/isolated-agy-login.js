@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
-const { extractEmbeddedIdentity, runSecurityInteractive } = require('./keychain/macos');
+const { extractEmbeddedIdentity, decodeSecurityPasswordOutput, runSecurityInteractive } = require('./keychain/macos');
 const { OFFICIAL_SERVICE, OFFICIAL_ACCOUNT } = require('./keychain/constants');
 
 const DEFAULT_LOGIN_TIMEOUT_MS = 120_000;
@@ -202,7 +202,7 @@ async function readSecretFromIsolatedKeychain(isolatedHome, options = {}) {
       timeoutMs: 5000
     });
     if (res.code === 0 && res.stdout) {
-      const secret = res.stdout.replace(/\r?\n$/, '');
+      const secret = decodeSecurityPasswordOutput(res.stdout.replace(/\r?\n$/, ''));
       if (secret) return secret;
     }
   } catch {
