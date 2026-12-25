@@ -7,8 +7,8 @@ const cp = require('node:child_process');
 const { createKeychainAdapter } = require('./keychain');
 const {
   getDefaultStateDbPath,
-  writeGuiSnapshotToDb,
-  clearGuiAuthInDb
+  writeGuiSnapshot,
+  clearGuiAuth
 } = require('./gui-state-store');
 
 const STRIP_ENV_PREFIXES = ['NODE_', 'ELECTRON_', 'DYLD_', 'LD_'];
@@ -315,7 +315,11 @@ async function runColdSwitch(job, deps = {}) {
   let rolledBack = false;
   if (job.mode === 'gui-add-new') {
     const dbPath = job.dbPath || getDefaultStateDbPath(job.homeDir);
-    const clearRes = clearGuiAuthInDb(dbPath, {
+    const clearRes = clearGuiAuth({
+      dbPath,
+      homeDir: job.homeDir,
+      geminiDir: job.geminiDir,
+      appSupportDir: job.appSupportDir,
       fs: fsMod,
       preserveOnboarding: job.preserveOnboarding !== false,
       runSqlite: deps.runSqlite
@@ -345,7 +349,11 @@ async function runColdSwitch(job, deps = {}) {
       }
     }
     const writeRes = readRes.ok && snapshot
-      ? writeGuiSnapshotToDb(dbPath, snapshot, {
+      ? writeGuiSnapshot(snapshot, {
+          dbPath,
+          homeDir: job.homeDir,
+          geminiDir: job.geminiDir,
+          appSupportDir: job.appSupportDir,
           fs: fsMod,
           preserveOnboarding: job.preserveOnboarding !== false,
           runSqlite: deps.runSqlite
@@ -362,7 +370,11 @@ async function runColdSwitch(job, deps = {}) {
         if (prevRead?.ok) {
           try {
             const prevSnap = JSON.parse(prevRead.secret);
-            const rbRes = writeGuiSnapshotToDb(dbPath, prevSnap, {
+            const rbRes = writeGuiSnapshot(prevSnap, {
+              dbPath,
+              homeDir: job.homeDir,
+              geminiDir: job.geminiDir,
+              appSupportDir: job.appSupportDir,
               fs: fsMod,
               preserveOnboarding: job.preserveOnboarding !== false,
               runSqlite: deps.runSqlite

@@ -2,7 +2,7 @@
   "plugin.name": "多账号管理",
   "badge.unauthenticated": "未登录",
   "badge.unauthenticatedCount": "未登录 ({count})",
-  "badge.accounts": "多账号",
+  "badge.accounts": "账号管理",
   "badge.sshReadonly": "SSH (只读)",
   "badge.tooltip": "GUI: {gui} | CLI: {cli}",
   "panel.title": "多账号管理",

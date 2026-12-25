@@ -535,19 +535,7 @@ async function mount(ctx) {
       };
     }
 
-    let label = t(locale, 'badge.accounts');
-    if (gui.activeSession?.authenticated && gui.activeSession?.email) {
-      const activeGuiAcc = (gui.accounts || []).find(
-        (/** @type {any} */ a) => normalizeEmailKey(a.email) === normalizeEmailKey(gui.activeSession.email)
-      );
-      label = formatShortAccountName(gui.activeSession.email, activeGuiAcc, gui.activeSession.name);
-    } else if (cli.activeSession?.authenticated && cli.activeSession?.email) {
-      const activeCliAcc = (cli.accounts || []).find(
-        (/** @type {any} */ a) => normalizeEmailKey(a.email) === normalizeEmailKey(cli.activeSession.email)
-      );
-      label = formatShortAccountName(cli.activeSession.email, activeCliAcc);
-    }
-
+    const label = t(locale, 'badge.accounts');
     const anyActive = Boolean(
       (gui.activeSession?.authenticated && gui.activeSession?.email) ||
       (cli.activeSession?.authenticated && cli.activeSession?.email)
