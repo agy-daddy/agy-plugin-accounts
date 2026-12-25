@@ -664,91 +664,130 @@ function createMacosKeychainAdapter(options = {}) {
     }
   }
 
-  async function writeSecretInMemory(service, account, secret, label) {
-    const safeService = validateKeychainToken(service, 'service');
-    const safeAccount = validateKeychainToken(account, 'account');
-    const hex = encodeHexSecret(secret);
-    const allowChunking = safeService !== OFFICIAL_SERVICE;
+  let writeQueue = Promise.resolve();
+  /**
+   * @template T
+   * @param {() => Promise<T>} fn
+   * @returns {Promise<T>}
+   */
+  function withWriteLock(fn) {
+    const run = writeQueue.then(fn, fn);
+    writeQueue = run.then(() => {}, () => {});
+    return run;
+  }
 
-    let prevChunkCount = 0;
-    if (allowChunking) {
-      const prevRes = await readRawSingleItem(safeService, safeAccount);
-      if (prevRes.ok) {
-        const prevManifest = parseChunkManifest(prevRes.secret);
-        if (prevManifest) prevChunkCount = prevManifest.chunks;
+  function writeSecretInMemory(service, account, secret, label) {
+    return withWriteLock(async () => {
+      if (!(await hasDefaultKeychain())) {
+        return {
+          ok: false,
+          code: 'KEYCHAIN_NO_DEFAULT',
+          error: 'No default system keychain was found'
+        };
       }
-    }
 
-    if ((hex.length <= MAX_INLINE_HEX_LEN && (!allowChunking || isPrintableAscii(secret))) || !allowChunking) {
-      const writeRes = await writeRawSingleItem(safeService, safeAccount, secret, label);
-      if (!writeRes.ok) return writeRes;
-      for (let i = 0; i < prevChunkCount; i += 1) {
+      const safeService = validateKeychainToken(service, 'service');
+      const safeAccount = validateKeychainToken(account, 'account');
+      const hex = encodeHexSecret(secret);
+      const allowChunking = safeService !== OFFICIAL_SERVICE;
+
+      let prevChunkCount = 0;
+      let prevManifest = null;
+      if (allowChunking) {
+        const prevRes = await readRawSingleItem(safeService, safeAccount);
+        if (prevRes.ok) {
+          prevManifest = parseChunkManifest(prevRes.secret);
+          if (prevManifest) prevChunkCount = prevManifest.chunks;
+        }
+      }
+
+      if ((hex.length <= MAX_INLINE_HEX_LEN && (!allowChunking || isPrintableAscii(secret))) || !allowChunking) {
+        const writeRes = await writeRawSingleItem(safeService, safeAccount, secret, label);
+        if (!writeRes.ok) return writeRes;
+        for (let i = 0; i < prevChunkCount; i += 1) {
+          await deleteRawSingleItem(safeService, getChunkAccountName(safeAccount, i)).catch(() => {});
+        }
+        return { ok: true };
+      }
+
+      const rawBuf = Buffer.from(secret, 'utf8');
+      const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
+      const b64 = zlib.gzipSync(rawBuf).toString('base64');
+      const chunks = [];
+      for (let offset = 0; offset < b64.length; offset += CHUNK_B64_LEN) {
+        chunks.push(b64.slice(offset, offset + CHUNK_B64_LEN));
+      }
+      if (chunks.length > MAX_CHUNKS) {
+        return {
+          ok: false,
+          code: 'KEYCHAIN_WRITE_FAILED',
+          error: `Keychain payload too large (${chunks.length} chunks > ${MAX_CHUNKS})`
+        };
+      }
+
+      if (prevManifest && prevManifest.sha256 === sha256 && prevManifest.chunks === chunks.length) {
+        let allPresent = true;
+        for (let i = 0; i < chunks.length; i += 1) {
+          const probe = await probeSlot(safeService, getChunkAccountName(safeAccount, i));
+          if (!probe.exists) {
+            allPresent = false;
+            break;
+          }
+        }
+        if (allPresent) {
+          return { ok: true, skipped: true };
+        }
+      }
+
+      const baseLabel = typeof label === 'string' && label.trim() ? label.trim() : safeAccount;
+      for (let i = 0; i < chunks.length; i += 1) {
+        const chunkRes = await writeRawSingleItem(
+          safeService,
+          getChunkAccountName(safeAccount, i),
+          chunks[i],
+          `${baseLabel} (chunk ${i + 1}/${chunks.length})`
+        );
+        if (!chunkRes.ok) {
+          return chunkRes;
+        }
+      }
+
+      const manifestJson = JSON.stringify({
+        __agyVaultChunked: CHUNK_MANIFEST_VERSION,
+        encoding: 'gzip+base64',
+        chunks: chunks.length,
+        sha256
+      });
+      const manifestRes = await writeRawSingleItem(safeService, safeAccount, manifestJson, label);
+      if (!manifestRes.ok) {
+        return manifestRes;
+      }
+
+      for (let i = chunks.length; i < prevChunkCount; i += 1) {
         await deleteRawSingleItem(safeService, getChunkAccountName(safeAccount, i)).catch(() => {});
       }
       return { ok: true };
-    }
-
-    const rawBuf = Buffer.from(secret, 'utf8');
-    const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
-    const b64 = zlib.gzipSync(rawBuf).toString('base64');
-    const chunks = [];
-    for (let offset = 0; offset < b64.length; offset += CHUNK_B64_LEN) {
-      chunks.push(b64.slice(offset, offset + CHUNK_B64_LEN));
-    }
-    if (chunks.length > MAX_CHUNKS) {
-      return {
-        ok: false,
-        code: 'KEYCHAIN_WRITE_FAILED',
-        error: `Keychain payload too large (${chunks.length} chunks > ${MAX_CHUNKS})`
-      };
-    }
-
-    const baseLabel = typeof label === 'string' && label.trim() ? label.trim() : safeAccount;
-    for (let i = 0; i < chunks.length; i += 1) {
-      const chunkRes = await writeRawSingleItem(
-        safeService,
-        getChunkAccountName(safeAccount, i),
-        chunks[i],
-        `${baseLabel} (chunk ${i + 1}/${chunks.length})`
-      );
-      if (!chunkRes.ok) {
-        return chunkRes;
-      }
-    }
-
-    const manifestJson = JSON.stringify({
-      __agyVaultChunked: CHUNK_MANIFEST_VERSION,
-      encoding: 'gzip+base64',
-      chunks: chunks.length,
-      sha256
     });
-    const manifestRes = await writeRawSingleItem(safeService, safeAccount, manifestJson, label);
-    if (!manifestRes.ok) {
-      return manifestRes;
-    }
-
-    for (let i = chunks.length; i < prevChunkCount; i += 1) {
-      await deleteRawSingleItem(safeService, getChunkAccountName(safeAccount, i)).catch(() => {});
-    }
-    return { ok: true };
   }
 
-  async function deleteSlot(service, account) {
-    const safeService = validateKeychainToken(service, 'service');
-    const safeAccount = validateKeychainToken(account, 'account');
-    let chunkCount = 0;
-    if (safeService !== OFFICIAL_SERVICE) {
-      const prevRes = await readRawSingleItem(safeService, safeAccount);
-      if (prevRes.ok) {
-        const prevManifest = parseChunkManifest(prevRes.secret);
-        if (prevManifest) chunkCount = prevManifest.chunks;
+  function deleteSlot(service, account) {
+    return withWriteLock(async () => {
+      const safeService = validateKeychainToken(service, 'service');
+      const safeAccount = validateKeychainToken(account, 'account');
+      let chunkCount = 0;
+      if (safeService !== OFFICIAL_SERVICE) {
+        const prevRes = await readRawSingleItem(safeService, safeAccount);
+        if (prevRes.ok) {
+          const prevManifest = parseChunkManifest(prevRes.secret);
+          if (prevManifest) chunkCount = prevManifest.chunks;
+        }
       }
-    }
-    const delRes = await deleteRawSingleItem(safeService, safeAccount);
-    for (let i = 0; i < chunkCount; i += 1) {
-      await deleteRawSingleItem(safeService, getChunkAccountName(safeAccount, i)).catch(() => {});
-    }
-    return delRes;
+      const delRes = await deleteRawSingleItem(safeService, safeAccount);
+      for (let i = 0; i < chunkCount; i += 1) {
+        await deleteRawSingleItem(safeService, getChunkAccountName(safeAccount, i)).catch(() => {});
+      }
+      return delRes;
+    });
   }
 
   return {
@@ -869,7 +908,8 @@ function createMacosKeychainAdapter(options = {}) {
       if (!writeRes.ok) return writeRes;
       return {
         ok: true,
-        slotId: safeSlot
+        slotId: safeSlot,
+        ...(writeRes.skipped ? { skipped: true } : {})
       };
     },
     /**
