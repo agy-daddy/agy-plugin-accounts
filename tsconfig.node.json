@@ -15,6 +15,7 @@
     "src/**/*.js"
   ],
   "exclude": [
+    "src/renderer.js",
     "test/**"
   ]
 }

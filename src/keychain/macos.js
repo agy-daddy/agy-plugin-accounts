@@ -1,6 +1,9 @@
 'use strict';
 
 const cp = require('node:child_process');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const zlib = require('node:zlib');
 const {
   OFFICIAL_SERVICE,
   OFFICIAL_ACCOUNT,
@@ -10,6 +13,121 @@ const {
 } = require('./constants');
 
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const PRINTABLE_ASCII_RE = /^[ -~]+$/;
+const MAX_INLINE_HEX_LEN = 2048;
+const CHUNK_B64_LEN = 1000;
+const CHUNK_MANIFEST_VERSION = 1;
+const CHUNK_ACCOUNT_SUFFIX = '#chunk:';
+const MAX_CHUNKS = 256;
+const BIOUTIL_BIN = '/usr/bin/bioutil';
+const SWIFT_BIN = '/usr/bin/swift';
+const OSASCRIPT_BIN = '/usr/bin/osascript';
+
+const BIOMETRIC_AUTH_SWIFT_SCRIPT = [
+  'import Foundation',
+  'import LocalAuthentication',
+  'let context = LAContext()',
+  'var authError: NSError?',
+  'let reason = "解锁多账号管理以访问系统钥匙串"',
+  'guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else {',
+  '  fputs("LA_UNAVAILABLE\\n", stderr)',
+  '  exit(2)',
+  '}',
+  'let sem = DispatchSemaphore(value: 0)',
+  'var exitCode: Int32 = 1',
+  'context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, error in',
+  '  if success {',
+  '    exitCode = 0',
+  '  } else if let err = error as? LAError, err.code == .userCancel || err.code == .systemCancel || err.code == .appCancel {',
+  '    fputs("LA_CANCELLED\\n", stderr)',
+  '    exitCode = 3',
+  '  } else {',
+  '    fputs("LA_FAILED\\n", stderr)',
+  '    exitCode = 4',
+  '  }',
+  '  sem.signal()',
+  '}',
+  'sem.wait()',
+  'exit(exitCode)'
+].join('\n');
+
+function isPrintableAscii(str) {
+  return typeof str === 'string' && PRINTABLE_ASCII_RE.test(str);
+}
+
+/**
+ * macOS `/usr/bin/security find-generic-password -w` prints raw hex when a
+ * stored value contains non-ASCII UTF-8 bytes or newlines. Decode it safely
+ * back to UTF-8 only when it is unambiguously a hex-encoded payload.
+ */
+function decodeSecurityPasswordOutput(raw) {
+  if (typeof raw !== 'string') return raw;
+  const trimmed = raw.trim();
+  if (trimmed.length < 16 || trimmed.length % 2 !== 0 || !/^[0-9a-f]+$/i.test(trimmed)) {
+    return raw;
+  }
+  try {
+    const buf = Buffer.from(trimmed, 'hex');
+    const decoded = buf.toString('utf8');
+    if (!Buffer.from(decoded, 'utf8').equals(buf)) {
+      return raw;
+    }
+    if (!isPrintableAscii(decoded) || decoded.startsWith('{') || decoded.startsWith('go-keyring-base64:')) {
+      return decoded;
+    }
+    return raw;
+  } catch {
+    return raw;
+  }
+}
+
+function classifySecurityFailure(res) {
+  const code = typeof res?.code === 'number' ? res.code : 1;
+  const stderr = String(res?.stderr || '');
+  if (
+    code === 36 ||
+    /user interaction is not allowed|-25308|errSecInteractionNotAllowed|errSecAuthFailed|-25293|keychain is locked/i.test(stderr)
+  ) {
+    return 'KEYCHAIN_LOCKED';
+  }
+  if (/default keychain could not be found|-25307/i.test(stderr)) {
+    return 'KEYCHAIN_NO_DEFAULT';
+  }
+  if (code === 44 || /could not be found|SecKeychainSearchCopyNext|-25300/i.test(stderr)) {
+    return 'KEYCHAIN_ITEM_NOT_FOUND';
+  }
+  return null;
+}
+
+function getChunkAccountName(account, index) {
+  return `${account}${CHUNK_ACCOUNT_SUFFIX}${index}`;
+}
+
+function parseChunkManifest(rawSecret) {
+  if (typeof rawSecret !== 'string' || !rawSecret.startsWith('{"__agyVaultChunked":')) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(rawSecret);
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (parsed.__agyVaultChunked !== CHUNK_MANIFEST_VERSION) return null;
+    if (parsed.encoding !== 'gzip+base64') return null;
+    if (!Number.isInteger(parsed.chunks) || parsed.chunks <= 0 || parsed.chunks > MAX_CHUNKS) {
+      return null;
+    }
+    if (typeof parsed.sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(parsed.sha256)) {
+      return null;
+    }
+    return {
+      __agyVaultChunked: CHUNK_MANIFEST_VERSION,
+      encoding: 'gzip+base64',
+      chunks: parsed.chunks,
+      sha256: parsed.sha256.toLowerCase()
+    };
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Validate a keychain attribute (service/account/label) so it cannot inject
@@ -183,7 +301,191 @@ function runSecurityInteractive(lines, options = {}) {
 }
 
 function createMacosKeychainAdapter(options = {}) {
+  const fsMod = options.fs || fs;
+  const envObj = options.env || process.env;
+  const spawnSyncFn = options.spawnSync || cp.spawnSync;
+  const autoUnlock = options.autoUnlock !== false;
   const runInteractive = (lines) => runSecurityInteractive(lines, options);
+
+  async function probeUnlockCapabilities() {
+    let defaultKeychainPath = null;
+    try {
+      const defRes = await runInteractive(['default-keychain']);
+      if (defRes.code === 0 && defRes.stdout) {
+        const match = defRes.stdout.match(/"([^"]+)"/);
+        defaultKeychainPath = match ? match[1] : defRes.stdout.trim() || null;
+      }
+    } catch {
+      defaultKeychainPath = null;
+    }
+
+    let touchIdConfigured = false;
+    try {
+      const bioRes = spawnSyncFn(options.bioutilBin || BIOUTIL_BIN, ['-r'], {
+        encoding: 'utf8',
+        timeout: 3000
+      });
+      const bioOut = String(bioRes?.stdout || '');
+      touchIdConfigured = /Effective biometrics for unlock:\s*1/i.test(bioOut);
+    } catch {
+      touchIdConfigured = false;
+    }
+
+    const isSsh = Boolean(envObj.SSH_CONNECTION || envObj.SSH_TTY);
+    const isTestMode = envObj.AGY_DADDY_TEST_MODE === '1';
+    const interactiveAvailable = !isSsh && !isTestMode;
+    const swiftExists = Boolean(fsMod.existsSync?.(options.swiftBin || SWIFT_BIN));
+    const osascriptExists = Boolean(fsMod.existsSync?.(options.osascriptBin || OSASCRIPT_BIN));
+
+    return {
+      platform: 'darwin',
+      touchIdConfigured,
+      touchIdPromptSupported: Boolean(interactiveAvailable && touchIdConfigured && swiftExists),
+      guiPasswordPromptSupported: Boolean(interactiveAvailable && osascriptExists),
+      defaultKeychainPath,
+      interactiveAvailable,
+      biometricDirectKeychainUnlock: false
+    };
+  }
+
+  async function unlockKeychain(opts = {}) {
+    if (typeof options.unlockHandler === 'function') {
+      return options.unlockHandler(opts);
+    }
+
+    const caps = await probeUnlockCapabilities();
+    if (!caps.interactiveAvailable) {
+      return {
+        ok: false,
+        code: 'KEYCHAIN_LOCKED',
+        method: 'none',
+        error: 'Keychain is locked and interactive unlock is unavailable in this environment.'
+      };
+    }
+
+    let usedBiometrics = false;
+    if (caps.touchIdPromptSupported && opts.useBiometrics !== false) {
+      try {
+        const bioRes = spawnSyncFn(options.swiftBin || SWIFT_BIN, ['-e', BIOMETRIC_AUTH_SWIFT_SCRIPT], {
+          encoding: 'utf8',
+          timeout: 60000
+        });
+        const stderr = String(bioRes?.stderr || '');
+        if (bioRes?.status === 3 || stderr.includes('LA_CANCELLED')) {
+          return {
+            ok: false,
+            code: 'KEYCHAIN_AUTH_CANCELLED',
+            method: 'biometrics',
+            error: 'Biometric authentication cancelled by user.'
+          };
+        }
+        if (bioRes?.status === 0) {
+          usedBiometrics = true;
+        }
+      } catch {
+        // Silently degrade to standard keychain unlock below
+      }
+    }
+
+    try {
+      const unlockNoPw = await runInteractive(['unlock-keychain']);
+      if (unlockNoPw.code === 0) {
+        return {
+          ok: true,
+          method: usedBiometrics ? 'biometrics+keychain' : 'keychain-unlocked'
+        };
+      }
+    } catch {
+      // Fall through to GUI password prompt
+    }
+
+    if (caps.guiPasswordPromptSupported) {
+      let pw = null;
+      try {
+        const script = 'display dialog "请输入 macOS 登录钥匙串密码以解锁多账号管理：" with title "解锁系统钥匙串" default answer "" with hidden answer buttons {"取消", "解锁"} default button "解锁"';
+        const promptRes = spawnSyncFn(options.osascriptBin || OSASCRIPT_BIN, ['-e', script], {
+          encoding: 'utf8',
+          timeout: 60000
+        });
+        if (promptRes?.status !== 0) {
+          return {
+            ok: false,
+            code: 'KEYCHAIN_AUTH_CANCELLED',
+            method: 'gui-password',
+            error: 'Keychain unlock cancelled by user.'
+          };
+        }
+        const rawOut = String(promptRes.stdout || '').trim();
+        const match = rawOut.match(/text returned:(.*)$/);
+        pw = match ? match[1] : '';
+        if (!pw) {
+          return {
+            ok: false,
+            code: 'KEYCHAIN_AUTH_CANCELLED',
+            method: 'gui-password',
+            error: 'Empty keychain password provided.'
+          };
+        }
+        const unlockRes = await runInteractive([`unlock-keychain -p ${formatInteractiveArg(pw)}`]);
+        pw = null;
+        if (unlockRes.code === 0) {
+          return {
+            ok: true,
+            method: usedBiometrics ? 'biometrics+gui-password' : 'gui-password'
+          };
+        }
+        return {
+          ok: false,
+          code: 'KEYCHAIN_LOCKED',
+          method: 'gui-password',
+          error: 'Failed to unlock system keychain.'
+        };
+      } catch {
+        pw = null;
+        return {
+          ok: false,
+          code: 'KEYCHAIN_LOCKED',
+          method: 'gui-password',
+          error: 'Failed to unlock system keychain.'
+        };
+      }
+    }
+
+    return {
+      ok: false,
+      code: 'KEYCHAIN_LOCKED',
+      method: 'none',
+      error: 'System keychain is locked and no unlock method succeeded.'
+    };
+  }
+
+  async function withAutoUnlockRetry(op) {
+    const first = await op();
+    if (!first.ok && first.code === 'KEYCHAIN_LOCKED' && autoUnlock) {
+      const unlockRes = await unlockKeychain();
+      if (unlockRes?.ok) {
+        return op();
+      }
+      return {
+        ok: false,
+        code: unlockRes?.code || 'KEYCHAIN_LOCKED',
+        error: unlockRes?.error || first.error
+      };
+    }
+    return first;
+  }
+
+  async function hasDefaultKeychain() {
+    try {
+      const defRes = await runInteractive(['default-keychain']);
+      if (defRes.code !== 0 && classifySecurityFailure(defRes) === 'KEYCHAIN_NO_DEFAULT') {
+        return false;
+      }
+      return true;
+    } catch {
+      return true;
+    }
+  }
 
   async function probeSlot(service, account) {
     const safeService = validateKeychainToken(service, 'service');
@@ -192,6 +494,13 @@ function createMacosKeychainAdapter(options = {}) {
     const cmd = `find-generic-password -s ${formatInteractiveArg(safeService)} -a ${formatInteractiveArg(safeAccount)}`;
     const res = await runInteractive([cmd]);
     if (res.code !== 0) {
+      const classified = classifySecurityFailure(res);
+      if (classified === 'KEYCHAIN_LOCKED' || classified === 'KEYCHAIN_NO_DEFAULT') {
+        return { exists: false, service: safeService, account: safeAccount, code: classified };
+      }
+      if (safeService === OFFICIAL_SERVICE && !(await hasDefaultKeychain())) {
+        return { exists: false, service: safeService, account: safeAccount, code: 'KEYCHAIN_NO_DEFAULT' };
+      }
       return { exists: false, service: safeService, account: safeAccount };
     }
     const labelMatch = res.stdout.match(/"labl"<blob>="([^"]*)"/);
@@ -203,19 +512,26 @@ function createMacosKeychainAdapter(options = {}) {
     };
   }
 
-  async function readSecretInMemory(service, account) {
+  async function readRawSingleItemOnce(service, account) {
     const safeService = validateKeychainToken(service, 'service');
     const safeAccount = validateKeychainToken(account, 'account');
     const cmd = `find-generic-password -s ${formatInteractiveArg(safeService)} -a ${formatInteractiveArg(safeAccount)} -w`;
     const res = await runInteractive([cmd]);
     if (res.code !== 0) {
+      const classified = classifySecurityFailure(res) || 'KEYCHAIN_ITEM_NOT_FOUND';
       return {
         ok: false,
-        code: 'KEYCHAIN_ITEM_NOT_FOUND',
-        error: `Keychain item not found for ${safeService}/${safeAccount}`
+        code: classified,
+        error:
+          classified === 'KEYCHAIN_LOCKED'
+            ? `Keychain is locked while reading ${safeService}/${safeAccount}`
+            : classified === 'KEYCHAIN_NO_DEFAULT'
+              ? 'No default system keychain was found'
+              : `Keychain item not found for ${safeService}/${safeAccount}`
       };
     }
-    const secret = res.stdout.replace(/\r?\n$/, '');
+    const rawSecret = res.stdout.replace(/\r?\n$/, '');
+    const secret = decodeSecurityPasswordOutput(rawSecret);
     if (!secret) {
       return {
         ok: false,
@@ -226,7 +542,11 @@ function createMacosKeychainAdapter(options = {}) {
     return { ok: true, secret };
   }
 
-  async function writeSecretInMemory(service, account, secret, label) {
+  function readRawSingleItem(service, account) {
+    return withAutoUnlockRetry(() => readRawSingleItemOnce(service, account));
+  }
+
+  async function writeRawSingleItemOnce(service, account, secret, label) {
     const safeService = validateKeychainToken(service, 'service');
     const safeAccount = validateKeychainToken(account, 'account');
     const hex = encodeHexSecret(secret);
@@ -244,11 +564,171 @@ function createMacosKeychainAdapter(options = {}) {
     parts.push('-X', hex);
     const res = await runInteractive([parts.join(' ')]);
     if (res.code !== 0) {
+      const classified = classifySecurityFailure(res);
+      return {
+        ok: false,
+        code: classified === 'KEYCHAIN_LOCKED' || classified === 'KEYCHAIN_NO_DEFAULT' ? classified : 'KEYCHAIN_WRITE_FAILED',
+        error:
+          classified === 'KEYCHAIN_LOCKED'
+            ? `Keychain is locked while writing ${safeService}/${safeAccount}`
+            : classified === 'KEYCHAIN_NO_DEFAULT'
+              ? 'No default system keychain was found'
+              : `Failed to write keychain item ${safeService}/${safeAccount} (exit ${res.code})`
+      };
+    }
+    return { ok: true };
+  }
+
+  function writeRawSingleItem(service, account, secret, label) {
+    return withAutoUnlockRetry(() => writeRawSingleItemOnce(service, account, secret, label));
+  }
+
+  async function deleteRawSingleItemOnce(service, account) {
+    const safeService = validateKeychainToken(service, 'service');
+    const safeAccount = validateKeychainToken(account, 'account');
+    const cmd = `delete-generic-password -s ${formatInteractiveArg(safeService)} -a ${formatInteractiveArg(safeAccount)}`;
+    const res = await runInteractive([cmd]);
+    if (res.code !== 0) {
+      const classified = classifySecurityFailure(res);
+      if (classified === 'KEYCHAIN_ITEM_NOT_FOUND') {
+        return { ok: true, existed: false, code: 'NOT_FOUND' };
+      }
+      if (classified === 'KEYCHAIN_LOCKED' || classified === 'KEYCHAIN_NO_DEFAULT') {
+        return {
+          ok: false,
+          existed: true,
+          code: classified,
+          error:
+            classified === 'KEYCHAIN_LOCKED'
+              ? `Keychain is locked while deleting ${safeService}/${safeAccount}`
+              : 'No default system keychain was found'
+        };
+      }
+      return {
+        ok: false,
+        existed: true,
+        code: 'KEYCHAIN_DELETE_FAILED',
+        error: `Failed to delete keychain item ${safeService}/${safeAccount}`
+      };
+    }
+    return { ok: true, existed: true };
+  }
+
+  function deleteRawSingleItem(service, account) {
+    return withAutoUnlockRetry(() => deleteRawSingleItemOnce(service, account));
+  }
+
+  async function readSecretInMemory(service, account) {
+    const safeService = validateKeychainToken(service, 'service');
+    const safeAccount = validateKeychainToken(account, 'account');
+    const res = await readRawSingleItem(safeService, safeAccount);
+    if (!res.ok) return res;
+
+    const manifest = parseChunkManifest(res.secret);
+    if (!manifest) {
+      return res;
+    }
+
+    const parts = [];
+    for (let i = 0; i < manifest.chunks; i += 1) {
+      const chunkAccount = getChunkAccountName(safeAccount, i);
+      const chunkRes = await readRawSingleItem(safeService, chunkAccount);
+      if (!chunkRes.ok) {
+        return {
+          ok: false,
+          code: 'KEYCHAIN_CHUNK_READ_FAILED',
+          error: `Failed to read keychain chunk ${i}/${manifest.chunks} for ${safeService}/${safeAccount}`
+        };
+      }
+      parts.push(chunkRes.secret);
+    }
+
+    try {
+      const compressed = Buffer.from(parts.join(''), 'base64');
+      const rawBuf = zlib.gunzipSync(compressed);
+      const digest = crypto.createHash('sha256').update(rawBuf).digest('hex');
+      if (digest !== manifest.sha256) {
+        return {
+          ok: false,
+          code: 'KEYCHAIN_CHUNK_CORRUPT',
+          error: `Keychain chunk checksum mismatch for ${safeService}/${safeAccount}`
+        };
+      }
+      return { ok: true, secret: rawBuf.toString('utf8') };
+    } catch {
+      return {
+        ok: false,
+        code: 'KEYCHAIN_CHUNK_CORRUPT',
+        error: `Failed to decode keychain chunks for ${safeService}/${safeAccount}`
+      };
+    }
+  }
+
+  async function writeSecretInMemory(service, account, secret, label) {
+    const safeService = validateKeychainToken(service, 'service');
+    const safeAccount = validateKeychainToken(account, 'account');
+    const hex = encodeHexSecret(secret);
+    const allowChunking = safeService !== OFFICIAL_SERVICE;
+
+    let prevChunkCount = 0;
+    if (allowChunking) {
+      const prevRes = await readRawSingleItem(safeService, safeAccount);
+      if (prevRes.ok) {
+        const prevManifest = parseChunkManifest(prevRes.secret);
+        if (prevManifest) prevChunkCount = prevManifest.chunks;
+      }
+    }
+
+    if ((hex.length <= MAX_INLINE_HEX_LEN && (!allowChunking || isPrintableAscii(secret))) || !allowChunking) {
+      const writeRes = await writeRawSingleItem(safeService, safeAccount, secret, label);
+      if (!writeRes.ok) return writeRes;
+      for (let i = 0; i < prevChunkCount; i += 1) {
+        await deleteRawSingleItem(safeService, getChunkAccountName(safeAccount, i)).catch(() => {});
+      }
+      return { ok: true };
+    }
+
+    const rawBuf = Buffer.from(secret, 'utf8');
+    const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex');
+    const b64 = zlib.gzipSync(rawBuf).toString('base64');
+    const chunks = [];
+    for (let offset = 0; offset < b64.length; offset += CHUNK_B64_LEN) {
+      chunks.push(b64.slice(offset, offset + CHUNK_B64_LEN));
+    }
+    if (chunks.length > MAX_CHUNKS) {
       return {
         ok: false,
         code: 'KEYCHAIN_WRITE_FAILED',
-        error: `Failed to write keychain item ${safeService}/${safeAccount} (exit ${res.code})`
+        error: `Keychain payload too large (${chunks.length} chunks > ${MAX_CHUNKS})`
       };
+    }
+
+    const baseLabel = typeof label === 'string' && label.trim() ? label.trim() : safeAccount;
+    for (let i = 0; i < chunks.length; i += 1) {
+      const chunkRes = await writeRawSingleItem(
+        safeService,
+        getChunkAccountName(safeAccount, i),
+        chunks[i],
+        `${baseLabel} (chunk ${i + 1}/${chunks.length})`
+      );
+      if (!chunkRes.ok) {
+        return chunkRes;
+      }
+    }
+
+    const manifestJson = JSON.stringify({
+      __agyVaultChunked: CHUNK_MANIFEST_VERSION,
+      encoding: 'gzip+base64',
+      chunks: chunks.length,
+      sha256
+    });
+    const manifestRes = await writeRawSingleItem(safeService, safeAccount, manifestJson, label);
+    if (!manifestRes.ok) {
+      return manifestRes;
+    }
+
+    for (let i = chunks.length; i < prevChunkCount; i += 1) {
+      await deleteRawSingleItem(safeService, getChunkAccountName(safeAccount, i)).catch(() => {});
     }
     return { ok: true };
   }
@@ -256,23 +736,26 @@ function createMacosKeychainAdapter(options = {}) {
   async function deleteSlot(service, account) {
     const safeService = validateKeychainToken(service, 'service');
     const safeAccount = validateKeychainToken(account, 'account');
-    const cmd = `delete-generic-password -s ${formatInteractiveArg(safeService)} -a ${formatInteractiveArg(safeAccount)}`;
-    const res = await runInteractive([cmd]);
-    if (res.code !== 0) {
-      const notFound = /could not be found|SecKeychainSearchCopyNext/i.test(res.stderr);
-      return {
-        ok: notFound,
-        existed: !notFound,
-        code: notFound ? 'NOT_FOUND' : 'KEYCHAIN_DELETE_FAILED',
-        error: notFound ? undefined : `Failed to delete keychain item ${safeService}/${safeAccount}`
-      };
+    let chunkCount = 0;
+    if (safeService !== OFFICIAL_SERVICE) {
+      const prevRes = await readRawSingleItem(safeService, safeAccount);
+      if (prevRes.ok) {
+        const prevManifest = parseChunkManifest(prevRes.secret);
+        if (prevManifest) chunkCount = prevManifest.chunks;
+      }
     }
-    return { ok: true, existed: true };
+    const delRes = await deleteRawSingleItem(safeService, safeAccount);
+    for (let i = 0; i < chunkCount; i += 1) {
+      await deleteRawSingleItem(safeService, getChunkAccountName(safeAccount, i)).catch(() => {});
+    }
+    return delRes;
   }
 
   return {
     platform: 'darwin',
     supported: true,
+    probeUnlockCapabilities,
+    unlockKeychain,
     probeOfficialSlot() {
       return probeSlot(OFFICIAL_SERVICE, OFFICIAL_ACCOUNT);
     },
@@ -413,5 +896,11 @@ module.exports = {
   formatInteractiveArg,
   encodeHexSecret,
   extractEmbeddedIdentity,
-  runSecurityInteractive
+  runSecurityInteractive,
+  parseChunkManifest,
+  isPrintableAscii,
+  decodeSecurityPasswordOutput,
+  classifySecurityFailure,
+  MAX_INLINE_HEX_LEN,
+  CHUNK_B64_LEN
 };

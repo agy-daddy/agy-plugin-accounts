@@ -54,6 +54,20 @@ function createUnsupportedKeychainAdapter(platform) {
     },
     async deleteGuiVaultSlot() {
       return fail();
+    },
+    async probeUnlockCapabilities() {
+      return {
+        platform,
+        touchIdConfigured: false,
+        touchIdPromptSupported: false,
+        guiPasswordPromptSupported: false,
+        defaultKeychainPath: null,
+        interactiveAvailable: false,
+        biometricDirectKeychainUnlock: false
+      };
+    },
+    async unlockKeychain() {
+      return fail();
     }
   };
 }

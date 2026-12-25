@@ -7,7 +7,7 @@
   "trustLevel": "T2",
   "defaultEnabled": false,
   "displayName": {
-    "zh-CN": "多账号冷切换 (Keychain Vault)",
+    "zh-CN": "多账号管理",
     "en": "Multi-Account Cold Switcher (Keychain Vault)"
   },
   "description": {
@@ -21,12 +21,18 @@
     "antigravity": ">=2.32.0"
   },
   "main": "./src/node.js",
+  "renderer": "./src/renderer.js",
   "world": "isolated",
   "dataVersion": 1,
   "activationEvents": [
     "onStartup",
     "onCommand:accounts.openPanel"
   ],
+  "requires": {
+    "anchors": [
+      "topbar.rightCluster"
+    ]
+  },
   "provides": {
     "services": {
       "accounts": {
@@ -40,6 +46,8 @@
     "surfaces": []
   },
   "permissions": [
+    "dom:read",
+    "dom:write",
     "rpc:read",
     "bridge:route",
     "fs:plugin-data",
@@ -51,12 +59,24 @@
     "~/.gemini"
   ],
   "contributes": {
+    "topbar.units": [
+      {
+        "id": "accounts-badge",
+        "order": 85
+      }
+    ],
+    "topbar.popovers": [
+      {
+        "id": "accounts-popover",
+        "anchorId": "accounts-badge"
+      }
+    ],
     "commands": [
       {
         "id": "accounts.openPanel",
         "title": {
-          "zh-CN": "打开多账号冷切换面板",
-          "en": "Open Multi-Account Switcher"
+          "zh-CN": "打开多账号管理面板",
+          "en": "Open Multi-Account Manager"
         }
       },
       {

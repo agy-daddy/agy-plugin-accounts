@@ -1,9 +1,22 @@
 {
   "title": {
-    "zh-CN": "多账号冷切换设置",
+    "zh-CN": "多账号管理设置",
     "en": "Multi-Account Cold Switcher Settings"
   },
   "fields": [
+    {
+      "key": "showTopbarBadge",
+      "type": "boolean",
+      "default": true,
+      "label": {
+        "zh-CN": "在顶栏显示当前账号胶囊",
+        "en": "Show active account badge in topbar"
+      },
+      "description": {
+        "zh-CN": "在顶栏右侧展示当前账号并可一键展开多账号管理面板",
+        "en": "Display current account status in topbar right cluster to open the account manager"
+      }
+    },
     {
       "key": "requireCliCheck",
       "type": "boolean",
@@ -91,9 +104,14 @@
     {
       "id": "open-accounts-panel",
       "command": "accounts.openPanel",
+      "args": [
+        {
+          "source": "settings"
+        }
+      ],
       "label": {
         "zh-CN": "打开多账号管理面板",
-        "en": "Open Account Switcher"
+        "en": "Open Multi-Account Manager"
       }
     },
     {
@@ -108,8 +126,8 @@
       "id": "add-new-account",
       "command": "accounts.addNew",
       "label": {
-        "zh-CN": "添加新账号（冷切登录）",
-        "en": "Add New Account (Cold Switch)"
+        "zh-CN": "添加 CLI 新账号（独立登录）",
+        "en": "Add CLI Account (Isolated Login)"
       }
     }
   ]
