@@ -4,14 +4,91 @@ const { ACCOUNTS_STYLES } = require('./styles');
 const {
   extractLocaleFromState,
   normalizeLocale,
+  normalizeDisplayTier,
   t,
   formatErrorCode,
   formatDiagnostic
 } = require('./i18n');
 
 const DEFAULT_SETTINGS = Object.freeze({
-  showTopbarBadge: true
+  showTopbarBadge: true,
+  accentPreset: 'neutral',
+  accentCustomHex: ''
 });
+
+const ACCENT_PRESET_HEX = Object.freeze({
+  neutral: null,
+  blue: '#3b82f6',
+  violet: '#8b5cf6',
+  emerald: '#10b981',
+  amber: '#f59e0b'
+});
+
+/**
+ * Normalize a #RGB or #RRGGBB hex color string.
+ * @param {unknown} raw
+ * @returns {string | null}
+ */
+function normalizeAccentHex(raw) {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(clean)) return clean.toLowerCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(clean)) {
+    const r = clean[1];
+    const g = clean[2];
+    const b = clean[3];
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  return null;
+}
+
+/**
+ * Convert a normalized #RRGGBB color into rgba().
+ * @param {string} hex
+ * @param {number} alpha
+ * @returns {string}
+ */
+function hexToRgba(hex, alpha) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+/**
+ * Resolve the active accent hex color from plugin settings (null = calm neutral default).
+ * @param {Record<string, any> | null | undefined} currentSettings
+ * @returns {string | null}
+ */
+function resolveAccentHex(currentSettings) {
+  if (!currentSettings || typeof currentSettings !== 'object') return null;
+  const custom = normalizeAccentHex(currentSettings.accentCustomHex);
+  if (custom) return custom;
+  const preset = typeof currentSettings.accentPreset === 'string'
+    ? currentSettings.accentPreset.trim().toLowerCase()
+    : 'neutral';
+  if (Object.prototype.hasOwnProperty.call(ACCENT_PRESET_HEX, preset)) {
+    return ACCENT_PRESET_HEX[preset];
+  }
+  return null;
+}
+
+/**
+ * Apply configured accent CSS variables onto the panel root element.
+ * @param {any} rootEl
+ * @param {Record<string, any> | null | undefined} currentSettings
+ */
+function applyAccentTokens(rootEl, currentSettings) {
+  const setProp = rootEl?.style?.setProperty;
+  if (typeof setProp !== 'function') return;
+  const accentHex = resolveAccentHex(currentSettings);
+  if (!accentHex) return;
+  rootEl.style.setProperty('--agy-acc-accent', accentHex);
+  rootEl.style.setProperty('--agy-acc-accent-border', hexToRgba(accentHex, 0.45));
+  rootEl.style.setProperty('--agy-acc-accent-bg', hexToRgba(accentHex, 0.14));
+  rootEl.style.setProperty('--agy-acc-accent-bg-soft', hexToRgba(accentHex, 0.05));
+}
 
 const ACCOUNTS_ICON_SVG =
   '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
@@ -162,8 +239,9 @@ function buildUnifiedAccountEntries(vaultState) {
     } else if (normalizeEmailKey(entry.label) === entry.email && typeof acc.label === 'string' && acc.label.trim()) {
       entry.label = acc.label.trim();
     }
-    if (acc.tier && (!entry.tier || pool === 'gui')) {
-      entry.tier = acc.tier;
+    const normTier = normalizeDisplayTier(acc.tier);
+    if (normTier && (!entry.tier || pool === 'gui')) {
+      entry.tier = normTier;
     }
     const ts = Date.parse(acc.lastSwitchedAt || acc.savedAt || '') || 0;
     if (ts > entry.sortTs) entry.sortTs = ts;
@@ -184,7 +262,8 @@ function buildUnifiedAccountEntries(vaultState) {
       if (normalizeEmailKey(e.label) === e.email && typeof gui.activeSession?.name === 'string' && gui.activeSession.name.trim()) {
         e.label = gui.activeSession.name.trim();
       }
-      if (!e.tier && gui.activeSession?.tier) e.tier = gui.activeSession.tier;
+      const guiTier = normalizeDisplayTier(gui.activeSession?.tier);
+      if (!e.tier && guiTier) e.tier = guiTier;
     }
   }
   if (cliActiveEmail) {
@@ -192,7 +271,8 @@ function buildUnifiedAccountEntries(vaultState) {
     if (e) {
       e.isCliActive = true;
       e.isAnyActive = true;
-      if (!e.tier && cli.activeSession?.tier) e.tier = cli.activeSession.tier;
+      const cliTier = normalizeDisplayTier(cli.activeSession?.tier);
+      if (!e.tier && cliTier) e.tier = cliTier;
     }
   }
 
@@ -454,10 +534,13 @@ async function mount(ctx) {
         }
       } else if (method === 'addNewAccount' && res?.ok) {
         const pool = res.pool || reqPayload.pool || 'cli';
-        if (pool === 'gui') {
+        if (res.account?.email) {
+          feedback = { kind: 'ok', key: 'feedback.addedToVault', vars: { email: res.account.email } };
+          void callAccounts('getState', null, { silent: true });
+        } else if (pool === 'gui' && res.relaunched) {
           feedback = { kind: 'ok', key: 'feedback.guiAddStarted' };
         } else {
-          feedback = { kind: 'ok', key: 'feedback.addedToVault', vars: { email: res.account?.email || '' } };
+          feedback = { kind: 'ok', key: 'feedback.addedToVault', vars: { email: '' } };
           void callAccounts('getState', null, { silent: true });
         }
       } else if (method === 'cancelAdd' && res?.ok) {
@@ -552,8 +635,9 @@ async function mount(ctx) {
    * @param {string} locale
    * @param {boolean} actionsDisabled
    * @param {boolean} isAddingCli
+   * @param {boolean} isAddingGui
    */
-  function buildAppOverviewCard(doc, pool, poolState, locale, actionsDisabled, isAddingCli) {
+  function buildAppOverviewCard(doc, pool, poolState, locale, actionsDisabled, isAddingCli, isAddingGui) {
     const card = createEl(doc, 'div', 'agy-acc-app-card', null, { 'data-app-card': pool });
     const isGui = pool === 'gui';
     const activeEmail = poolState?.activeSession?.authenticated && poolState?.activeSession?.email
@@ -618,7 +702,21 @@ async function mount(ctx) {
     });
     acts.appendChild(saveBtn);
 
-    if (!isGui && isAddingCli) {
+    if (isGui && isAddingGui) {
+      const cancelBtn = createEl(
+        doc,
+        'button',
+        'agy-acc-btn agy-acc-btn--compact agy-acc-btn--danger',
+        t(locale, 'action.cancelAdd'),
+        { 'data-action': 'cancel-add-gui' }
+      );
+      cancelBtn.type = 'button';
+      cancelBtn.disabled = pendingAction === 'cancelAdd';
+      cancelBtn.addEventListener('click', () => {
+        void callAccounts('cancelAdd', { pool: 'gui' });
+      });
+      acts.appendChild(cancelBtn);
+    } else if (!isGui && isAddingCli) {
       const cancelBtn = createEl(
         doc,
         'button',
@@ -629,7 +727,7 @@ async function mount(ctx) {
       cancelBtn.type = 'button';
       cancelBtn.disabled = pendingAction === 'cancelAdd';
       cancelBtn.addEventListener('click', () => {
-        void callAccounts('cancelAdd', {});
+        void callAccounts('cancelAdd', { pool: 'cli' });
       });
       acts.appendChild(cancelBtn);
     } else {
@@ -641,17 +739,12 @@ async function mount(ctx) {
         { 'data-action': `add-${pool}` }
       );
       addBtn.type = 'button';
-      addBtn.disabled = actionsDisabled || isDbMissing;
+      addBtn.disabled = actionsDisabled;
       addBtn.addEventListener('click', () => {
         confirmingSwitch = null;
         confirmingDelete = null;
-        if (isGui) {
-          confirmingGuiAdd = !confirmingGuiAdd;
-          renderBody();
-        } else {
-          confirmingGuiAdd = false;
-          void callAccounts('addNewAccount', { pool: 'cli' });
-        }
+        confirmingGuiAdd = false;
+        void callAccounts('addNewAccount', { pool });
       });
       acts.appendChild(addBtn);
     }
@@ -674,11 +767,13 @@ async function mount(ctx) {
     const isActive = isGui ? Boolean(entry.isGuiActive) : Boolean(entry.isCliActive);
     const appShort = t(locale, isGui ? 'app.guiShort' : 'app.cliShort');
 
-    const row = createEl(doc, 'div', 'agy-acc-app-row', null, { 'data-app-row': pool });
+    const rowCls = !record && !isActive ? 'agy-acc-app-row agy-acc-app-row--empty' : 'agy-acc-app-row';
+    const row = createEl(doc, 'div', rowCls, null, { 'data-app-row': pool });
     const info = createEl(doc, 'div', 'agy-acc-app-row-info');
     info.appendChild(createEl(doc, 'span', `agy-acc-app-badge agy-acc-app-badge--${pool}`, appShort));
 
     if (isActive) {
+      info.appendChild(createEl(doc, 'span', 'agy-acc-dot agy-acc-dot--on'));
       info.appendChild(createEl(doc, 'span', 'agy-acc-pill agy-acc-pill--active', t(locale, 'pill.active')));
     }
     if (record) {
@@ -697,7 +792,7 @@ async function mount(ctx) {
       const swBtn = createEl(
         doc,
         'button',
-        'agy-acc-btn agy-acc-btn--compact agy-acc-btn--primary',
+        'agy-acc-btn agy-acc-btn--compact',
         t(locale, isGui ? 'action.switchGui' : 'action.switchCli'),
         { 'data-action': `switch-${pool}` }
       );
@@ -732,7 +827,7 @@ async function mount(ctx) {
       const delBtn = createEl(
         doc,
         'button',
-        'agy-acc-btn agy-acc-btn--compact agy-acc-btn--danger',
+        'agy-acc-btn agy-acc-btn--compact agy-acc-btn--ghost-danger',
         t(locale, 'action.delete'),
         { 'data-action': `delete-${pool}` }
       );
@@ -771,12 +866,19 @@ async function mount(ctx) {
     const sessionDiag = cli.sessionDiagnostic || vaultState?.sessionDiagnostic || null;
     const isSsh = Boolean(vaultState?.isRemoteSsh);
     const isSupported = vaultState?.supported !== false;
-    const isBusy = Boolean(pendingAction) || Boolean(vaultState?.addingAccount);
-    const isAddingCli = pendingAction === 'addNewAccount' || Boolean(vaultState?.addingAccount);
+    const isAddingCli = Boolean(vaultState?.addingAccount);
+    const isAddingGui = Boolean(vaultState?.addingGuiAccount);
+    const isBusy = Boolean(pendingAction) || isAddingCli || isAddingGui;
     const actionsDisabled = isSsh || !isSupported || isBusy;
     const isGuiDbMissing = gui.dbExists === false;
 
     const root = createEl(doc, 'div', 'agy-acc-root');
+    const effectiveSettings = {
+      ...DEFAULT_SETTINGS,
+      ...(vaultState?.settings || {}),
+      ...(settings || {})
+    };
+    applyAccentTokens(root, effectiveSettings);
 
     // 1. Remote SSH notice
     if (isSsh) {
@@ -832,9 +934,10 @@ async function mount(ctx) {
     }
 
     // 5. CLI isolated login in progress banner
-    if (isAddingCli) {
+    if (isAddingCli || isAddingGui) {
+      const activePool = isAddingGui ? 'gui' : 'cli';
       const box = createEl(doc, 'div', 'agy-acc-confirm');
-      box.appendChild(createEl(doc, 'div', null, t(locale, 'addNew.inProgress')));
+      box.appendChild(createEl(doc, 'div', null, t(locale, isAddingGui ? 'addGui.inProgress' : 'addNew.inProgress')));
       const row = createEl(doc, 'div', 'agy-acc-actions');
       const cancelAddBtn = createEl(
         doc,
@@ -846,7 +949,7 @@ async function mount(ctx) {
       cancelAddBtn.type = 'button';
       cancelAddBtn.disabled = pendingAction === 'cancelAdd';
       cancelAddBtn.addEventListener('click', () => {
-        void callAccounts('cancelAdd', {});
+        void callAccounts('cancelAdd', { pool: activePool });
       });
       row.appendChild(cancelAddBtn);
       box.appendChild(row);
@@ -903,8 +1006,8 @@ async function mount(ctx) {
     overviewSection.appendChild(overviewHead);
 
     const appsGrid = createEl(doc, 'div', 'agy-acc-apps-grid');
-    appsGrid.appendChild(buildAppOverviewCard(doc, 'gui', gui, locale, actionsDisabled, isAddingCli));
-    appsGrid.appendChild(buildAppOverviewCard(doc, 'cli', cli, locale, actionsDisabled, isAddingCli));
+    appsGrid.appendChild(buildAppOverviewCard(doc, 'gui', gui, locale, actionsDisabled, isAddingCli, isAddingGui));
+    appsGrid.appendChild(buildAppOverviewCard(doc, 'cli', cli, locale, actionsDisabled, isAddingCli, isAddingGui));
     overviewSection.appendChild(appsGrid);
     root.appendChild(overviewSection);
 
@@ -954,8 +1057,9 @@ async function mount(ctx) {
         const titleGroup = createEl(doc, 'div', 'agy-acc-title-group');
         const titleLine = createEl(doc, 'div', 'agy-acc-title-line');
         titleLine.appendChild(createEl(doc, 'span', 'agy-acc-title', entry.label || entry.email));
-        if (entry.tier) {
-          titleLine.appendChild(createEl(doc, 'span', 'agy-acc-pill', entry.tier));
+        const displayTier = normalizeDisplayTier(entry.tier);
+        if (displayTier) {
+          titleLine.appendChild(createEl(doc, 'span', 'agy-acc-pill', displayTier));
         }
         titleGroup.appendChild(titleLine);
         if (entry.label && normalizeEmailKey(entry.label) !== entry.email) {
@@ -1264,6 +1368,9 @@ async function mount(ctx) {
   const stopSettings = ctx.settings?.onChange?.((/** @type {any} */ nextValues) => {
     settings = { ...DEFAULT_SETTINGS, ...(nextValues || {}) };
     syncUnit();
+    if (!disposed && popBodyEl) {
+      renderBody();
+    }
   });
 
   disposers.push(
@@ -1308,5 +1415,6 @@ module.exports = {
   mount,
   dispose,
   buildUnifiedAccountEntries,
-  normalizeStatePayload
+  normalizeStatePayload,
+  resolveAccentHex
 };

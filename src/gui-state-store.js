@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
+const { normalizeDisplayTier } = require('./i18n');
 
 const SQLITE3_BIN = '/usr/bin/sqlite3';
 
@@ -313,13 +314,16 @@ function parseGuiAuthStatusMetadata(rawAuthStatus) {
     const rawName = parsed.name || user.name || user.displayName || null;
     const name = typeof rawName === 'string' && rawName.trim() ? rawName.trim() : null;
     const rawTier =
-      user.planStatus?.planInfo?.teamsTier ||
       user.userTier?.name ||
       user.userTier?.id ||
+      user.planStatus?.planInfo?.planName ||
+      user.planStatus?.planInfo?.teamsTier ||
       parsed.tier ||
+      user.tier ||
+      user.plan ||
       parsed.plan ||
       null;
-    const tier = typeof rawTier === 'string' && rawTier.trim() ? rawTier.trim() : null;
+    const tier = normalizeDisplayTier(rawTier);
     return { email, name, tier };
   } catch {
     return { email: null, name: null, tier: null };

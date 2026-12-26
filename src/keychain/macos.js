@@ -932,20 +932,34 @@ function createMacosKeychainAdapter(options = {}) {
         identity: extractEmbeddedIdentity(readRes.secret)
       };
     },
-    async deleteOfficialSlot() {
+    deleteOfficialSlot() {
       let deletedAny = false;
       let lastRes = { ok: true };
-      for (const account of OFFICIAL_ACCOUNTS) {
-        const res = await deleteSlot(OFFICIAL_SERVICE, account);
-        if (res.ok) {
-          deletedAny = true;
-        } else if (res.code !== 'KEYCHAIN_ITEM_NOT_FOUND') {
-          return res;
-        } else {
-          lastRes = res;
+      return (async () => {
+        for (const account of OFFICIAL_ACCOUNTS) {
+          const res = await deleteSlot(OFFICIAL_SERVICE, account);
+          if (res.ok) {
+            deletedAny = true;
+          } else if (res.code !== 'KEYCHAIN_ITEM_NOT_FOUND') {
+            return res;
+          } else {
+            lastRes = res;
+          }
         }
-      }
-      return deletedAny ? { ok: true } : lastRes;
+        return deletedAny ? { ok: true } : lastRes;
+      })();
+    },
+    /**
+     * Write a unified credential payload to the official ("gemini", "antigravity-unified") slot.
+     * @param {{ secret?: string }} [opts]
+     */
+    async writeOfficialUnifiedSlot({ secret } = {}) {
+      return writeSecretInMemory(
+        OFFICIAL_SERVICE,
+        OFFICIAL_UNIFIED_ACCOUNT,
+        secret,
+        OFFICIAL_UNIFIED_ACCOUNT
+      );
     },
     /**
      * @param {{ slotId?: string }} [opts]

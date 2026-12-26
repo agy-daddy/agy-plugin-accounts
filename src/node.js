@@ -4,7 +4,7 @@ const cp = require('node:child_process');
 const { createAccountSwitcher } = require('./account-switcher');
 const { buildCleanLaunchEnv } = require('./cold-switch-helper');
 const { buildTrayMenuDef } = require('./tray-menu');
-const { extractLocaleFromState, normalizeLocale, t } = require('./i18n');
+const { extractLocaleFromState, normalizeLocale, normalizeDisplayTier, t } = require('./i18n');
 
 const DEFAULT_SETTINGS = Object.freeze({
   showTopbarBadge: true,
@@ -13,7 +13,9 @@ const DEFAULT_SETTINGS = Object.freeze({
   preserveOnboardingPerAccount: true,
   launcherCommand: 'agy-daddy',
   antigravityAppPath: '/Applications/Antigravity.app',
-  coldStopTimeoutSec: 15
+  coldStopTimeoutSec: 15,
+  accentPreset: 'neutral',
+  accentCustomHex: ''
 });
 
 const PANEL_REQUEST_TTL_MS = 30000;
@@ -75,13 +77,15 @@ function parseUserStatus(raw) {
     user.accountEmail ||
     raw.email ||
     null;
-  const tier =
-    user.planStatus?.planInfo?.teamsTier ||
+  const tier = normalizeDisplayTier(
     user.userTier?.name ||
     user.userTier?.id ||
+    user.planStatus?.planInfo?.planName ||
+    user.planStatus?.planInfo?.teamsTier ||
     user.tier ||
     user.plan ||
-    null;
+    null
+  );
   const isRemoteSsh = Boolean(raw.isRemoteSsh || raw.remoteAuthority);
   return { email, tier, isRemoteSsh };
 }
@@ -393,8 +397,8 @@ async function activate(host) {
       schedulePostHelperRefresh(res);
       return res;
     },
-    async cancelAddAccount() {
-      const res = switcher.cancelAddAccount();
+    async cancelAddAccount(payload = {}) {
+      const res = switcher.cancelAddAccount(payload);
       await publishState();
       return res;
     }
@@ -439,8 +443,8 @@ async function activate(host) {
     ['/update-label', async (body) => await serviceMethods.updateLabel(body || {})],
     ['/delete-account', async (body) => await serviceMethods.deleteAccount(body || {})],
     ['/switch-account', async (body) => await serviceMethods.switchAccount(body || {})],
-    ['/add-new-account', async (body) => await serviceMethods.addNewAccount(body || {})],
-    ['/add-cancel', async () => await serviceMethods.cancelAddAccount()]
+    ['/add-new-account', async (body) => await serviceMethods.addNewAccount(body || {}), { timeoutMs: 210000 }],
+    ['/add-cancel', async (body) => await serviceMethods.cancelAddAccount(body || {})]
   ];
   const stopRoutes = [];
   if (host.bridge?.registerRoute) {

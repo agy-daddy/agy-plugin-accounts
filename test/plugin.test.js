@@ -628,3 +628,16 @@ test('GetUserStatus RPC failure returns redacted diagnostic in state without lea
     await harness.cleanup();
   }
 });
+
+test('parseUserStatus prefers userTier.name over legacy planStatus.planInfo.teamsTier', () => {
+  const { parseUserStatus } = require('../src/node');
+  const parsed = parseUserStatus({
+    userStatus: {
+      email: 'ultra@example.com',
+      userTier: { name: 'Google AI Ultra', id: 'g1-ultra-tier' },
+      planStatus: { planInfo: { teamsTier: 'TEAMS_TIER_PRO' } }
+    }
+  });
+  assert.equal(parsed.email, 'ultra@example.com');
+  assert.equal(parsed.tier, 'Google AI Ultra');
+});

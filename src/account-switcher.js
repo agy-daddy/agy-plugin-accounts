@@ -7,6 +7,8 @@ const cp = require('node:child_process');
 const crypto = require('node:crypto');
 const { createKeychainAdapter } = require('./keychain');
 const { createIsolatedAgyLoginRunner } = require('./isolated-agy-login');
+const { createIsolatedGuiLoginRunner } = require('./isolated-gui-login');
+const { normalizeDisplayTier } = require('./i18n');
 const { isAntigravityRuntimeProcess, runColdSwitch } = require('./cold-switch-helper');
 const {
   getDefaultStateDbPath,
@@ -56,6 +58,10 @@ function normalizeEmail(email) {
   return clean && clean.includes('@') ? clean : null;
 }
 
+function normalizeRealTier(raw) {
+  return normalizeDisplayTier(raw);
+}
+
 function makeSlotId(email) {
   const hash = crypto.createHash('sha256').update(String(email)).digest('hex').slice(0, 12);
   const safePrefix = String(email).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 24);
@@ -100,8 +106,10 @@ function createAccountSwitcher(options = {}) {
   const dbPath = options.dbPath || getDefaultStateDbPath(homeDir);
   const runSqlite = options.runSqlite;
   const isolatedLoginRunner = options.isolatedLoginRunner || createIsolatedAgyLoginRunner(options.isolatedLoginOptions || {});
+  const isolatedGuiLoginRunner = options.isolatedGuiLoginRunner || createIsolatedGuiLoginRunner(options.isolatedGuiLoginOptions || {});
   const onStateChange = typeof options.onStateChange === 'function' ? options.onStateChange : null;
   let currentAddToken = null;
+  let currentGuiAddToken = null;
 
   function readMeta() {
     const res = storage.readJson(VAULT_META_FILE, {
@@ -189,6 +197,27 @@ function createAccountSwitcher(options = {}) {
     const session = await getSessionInfo();
     const officialProbe = await keychain.probeOfficialSlot();
     const rpcEmail = normalizeEmail(session?.email);
+    const rpcTier = normalizeRealTier(session?.tier);
+
+    // Sync real subscription tier from GetUserStatus to matching GUI/CLI accounts
+    if (rpcEmail && rpcTier) {
+      let metaDirty = false;
+      for (const acc of meta.cli.accounts) {
+        if (normalizeEmail(acc.email) === rpcEmail && acc.tier !== rpcTier) {
+          acc.tier = rpcTier;
+          metaDirty = true;
+        }
+      }
+      for (const acc of meta.gui.accounts) {
+        if (normalizeEmail(acc.email) === rpcEmail && acc.tier !== rpcTier) {
+          acc.tier = rpcTier;
+          metaDirty = true;
+        }
+      }
+      if (metaDirty) {
+        writeMeta(meta);
+      }
+    }
 
     // Offline CLI identity fallback: read email from ("gemini", "antigravity") in memory
     let keychainCliEmail = null;
@@ -245,14 +274,14 @@ function createAccountSwitcher(options = {}) {
     const cliActiveSession = {
       authenticated: Boolean(cliActiveEmail),
       email: cliActiveEmail,
-      tier: session?.tier || null
+      tier: (rpcEmail && cliActiveEmail && rpcEmail === cliActiveEmail ? rpcTier : null) || (!rpcEmail ? rpcTier : null)
     };
 
     const guiActiveSession = {
       authenticated: Boolean(guiIdentity.authenticated && guiActiveEmail),
       email: guiActiveEmail,
       name: guiIdentity.name || null,
-      tier: guiIdentity.tier || null,
+      tier: normalizeRealTier(guiIdentity.tier) || (rpcEmail && guiActiveEmail && rpcEmail === guiActiveEmail ? rpcTier : null),
       hasAuthToken: Boolean(guiIdentity.hasAuthToken)
     };
 
@@ -281,6 +310,7 @@ function createAccountSwitcher(options = {}) {
       activeCliCount: getActiveCliProcesses().length,
       activeGuiCount: getActiveGuiProcesses().length,
       addingAccount: Boolean(isolatedLoginRunner.isInProgress?.()),
+      addingGuiAccount: Boolean(isolatedGuiLoginRunner.isInProgress?.()),
       lastSwitchResult: readLastSwitch()
     };
   }
@@ -337,13 +367,15 @@ function createAccountSwitcher(options = {}) {
       return writeRes;
     }
 
+    const rpcEmail = normalizeEmail(session?.email);
+    const matchedRpcTier = rpcEmail && rpcEmail === resolvedEmail ? normalizeRealTier(session?.tier) : null;
     const now = new Date().toISOString();
     const record = {
       id: existingIdx >= 0 ? meta.gui.accounts[existingIdx].id : `gui_${crypto.randomBytes(6).toString('hex')}`,
       slotId,
       email: resolvedEmail,
       label: (typeof label === 'string' && label.trim()) || (existingIdx >= 0 ? meta.gui.accounts[existingIdx].label : recordLabel),
-      tier: snapRes.identity?.tier || (existingIdx >= 0 ? meta.gui.accounts[existingIdx].tier : 'standard'),
+      tier: normalizeRealTier(snapRes.identity?.tier) || matchedRpcTier || (existingIdx >= 0 ? meta.gui.accounts[existingIdx].tier : 'standard'),
       savedAt: now,
       lastSwitchedAt: existingIdx >= 0 ? meta.gui.accounts[existingIdx].lastSwitchedAt : null
     };
@@ -432,13 +464,15 @@ function createAccountSwitcher(options = {}) {
       return backupRes;
     }
 
+    const rpcEmailForTier = normalizeEmail(session?.email);
+    const matchedCliRpcTier = rpcEmailForTier && rpcEmailForTier === resolvedEmail ? normalizeRealTier(session?.tier) : null;
     const now = new Date().toISOString();
     const record = {
       id: existingIdx >= 0 ? meta.cli.accounts[existingIdx].id : `acc_${crypto.randomBytes(6).toString('hex')}`,
       slotId,
       email: resolvedEmail,
       label: (typeof label === 'string' && label.trim()) || (existingIdx >= 0 ? meta.cli.accounts[existingIdx].label : resolvedEmail),
-      tier: session?.tier || (existingIdx >= 0 ? meta.cli.accounts[existingIdx].tier : 'standard'),
+      tier: matchedCliRpcTier || (existingIdx >= 0 ? meta.cli.accounts[existingIdx].tier : 'standard'),
       savedAt: now,
       lastSwitchedAt: existingIdx >= 0 ? meta.cli.accounts[existingIdx].lastSwitchedAt : null
     };
@@ -764,7 +798,7 @@ function createAccountSwitcher(options = {}) {
     return switchCliAccount({ accountId, confirm });
   }
 
-  async function addNewGuiAccount() {
+  async function addNewGuiAccount(opts = {}) {
     if (!keychain.supported) {
       return {
         ok: false,
@@ -781,67 +815,97 @@ function createAccountSwitcher(options = {}) {
         error: 'Zero-Patch mode does not support in-place account switching over built-in Remote SSH.'
       };
     }
-    if (!hasGuiStorage({ dbPath, homeDir, fs: fsMod })) {
-      return {
-        ok: false,
-        code: 'GUI_DB_MISSING',
-        error: 'Antigravity GUI credential storage was not found.'
-      };
-    }
-
-    // Backup current GUI account before clearing auth slots
-    const currentGui = readGuiIdentity({ dbPath, homeDir, fs: fsMod, runSqlite });
-    let fromAccountId = null;
-    if (currentGui.ok && currentGui.authenticated && currentGui.email) {
-      const saveRes = await saveCurrentGuiAccount();
-      if (saveRes.ok) {
-        fromAccountId = saveRes.account.id;
-      }
-    }
 
     const settings = getSettings();
-    const pluginDataDir = storage.pluginDir || path.join(homeDir, '.agy-daddy', 'plugins-data', 'community.accounts');
-    const job = {
-      mode: 'gui-add-new',
-      fromAccountId,
-      dbPath,
-      homeDir,
-      appSupportDir: path.join(homeDir, 'Library', 'Application Support', 'Antigravity'),
-      geminiDir: path.join(homeDir, '.gemini'),
-      onboardingDir: path.join(pluginDataDir, 'onboarding'),
-      resultFile: path.join(pluginDataDir, LAST_SWITCH_FILE),
-      preserveOnboarding: settings.preserveOnboardingPerAccount !== false,
-      launcherCommand: settings.launcherCommand || 'agy-daddy',
-      appPath: settings.antigravityAppPath || '/Applications/Antigravity.app',
-      timeoutMs: (settings.coldStopTimeoutSec || 15) * 1000
-    };
-
-    const activeGuiProcs = getActiveGuiProcesses();
-    if (activeGuiProcs.length === 0) {
-      const offlineRes = await runOfflineColdSwitch(
-        { ...job, skipStop: true, skipRelaunch: false },
-        { fs: fsMod, keychain, runSqlite, relaunch: options.relaunch }
-      );
-      if (!offlineRes.ok) {
-        return offlineRes;
-      }
-      return {
-        ok: true,
-        mode: 'gui-add-new',
-        pool: 'gui',
-        relaunched: true
-      };
+    const addToken = !currentGuiAddToken ? { cancelled: false } : null;
+    if (addToken) {
+      currentGuiAddToken = addToken;
     }
 
-    const jobFile = writeJobFile(job);
-    const spawnRes = spawnHelper(jobFile);
-    return {
-      ok: true,
-      mode: 'gui-add-new',
-      pool: 'gui',
-      relaunched: true,
-      helperPid: spawnRes?.pid || null
-    };
+    try {
+      const loginPromise = isolatedGuiLoginRunner.run({
+        appPath: settings.antigravityAppPath || '/Applications/Antigravity.app',
+        timeoutMs: opts.timeoutMs
+      });
+      if (onStateChange) {
+        void Promise.resolve().then(() => onStateChange());
+      }
+      const loginRes = await loginPromise;
+
+      if (!loginRes.ok) {
+        return loginRes;
+      }
+      if (addToken?.cancelled) {
+        return {
+          ok: false,
+          code: 'ADD_ACCOUNT_CANCELLED',
+          error: 'Add-account authentication was cancelled.'
+        };
+      }
+
+      const resolvedEmail = normalizeEmail(loginRes.identity?.email);
+      if (!resolvedEmail) {
+        return {
+          ok: false,
+          code: 'IDENTITY_UNKNOWN',
+          error: 'Unable to determine account email from isolated GUI login.'
+        };
+      }
+
+      const meta = readMeta();
+      const existingIdx = meta.gui.accounts.findIndex((a) => normalizeEmail(a.email) === resolvedEmail);
+      const slotId = existingIdx >= 0 ? meta.gui.accounts[existingIdx].slotId : makeSlotId(resolvedEmail);
+      const existing = existingIdx >= 0 ? meta.gui.accounts[existingIdx] : null;
+      const label = (typeof opts.label === 'string' && opts.label.trim()) || existing?.label || resolvedEmail;
+
+      if (addToken?.cancelled) {
+        return {
+          ok: false,
+          code: 'ADD_ACCOUNT_CANCELLED',
+          error: 'Add-account authentication was cancelled.'
+        };
+      }
+
+      const writeRes = await keychain.writeGuiVaultSlot({
+        slotId,
+        secret: JSON.stringify(loginRes.snapshot),
+        label
+      });
+      if (!writeRes.ok) {
+        return writeRes;
+      }
+
+      const now = new Date().toISOString();
+      const record = {
+        id: existing ? existing.id : `acc_${crypto.randomBytes(6).toString('hex')}`,
+        slotId,
+        email: resolvedEmail,
+        label,
+        tier: existing?.tier || 'standard',
+        savedAt: now,
+        lastSwitchedAt: existing?.lastSwitchedAt || null
+      };
+
+      if (existingIdx >= 0) {
+        meta.gui.accounts[existingIdx] = record;
+      } else {
+        meta.gui.accounts.push(record);
+      }
+      // Preserve meta.gui.activeAccountId so the running primary GUI account stays active
+      writeMeta(meta);
+
+      return {
+        ok: true,
+        mode: 'gui-add-isolated',
+        pool: 'gui',
+        account: record,
+        updated: existingIdx >= 0
+      };
+    } finally {
+      if (addToken && currentGuiAddToken === addToken) {
+        currentGuiAddToken = null;
+      }
+    }
   }
 
   async function probeOfficialSnapshot() {
@@ -861,7 +925,7 @@ function createAccountSwitcher(options = {}) {
 
   async function addNewAccount(opts = {}) {
     if (opts.pool === 'gui') {
-      return addNewGuiAccount();
+      return addNewGuiAccount(opts);
     }
     if (!keychain.supported) {
       return {
@@ -994,17 +1058,39 @@ function createAccountSwitcher(options = {}) {
     }
   }
 
-  function cancelAddAccount() {
-    const res = isolatedLoginRunner.cancel();
-    if (currentAddToken) {
-      if (res?.ok) {
-        currentAddToken.cancelled = true;
-      } else if (res?.code === 'NO_ACTIVE_ADD_ACCOUNT') {
-        currentAddToken.cancelled = true;
-        return { ok: true, code: 'ADD_ACCOUNT_CANCELLED' };
+  function cancelAddAccount(opts = {}) {
+    const requestedPool = opts?.pool;
+    const cancelGui = () => {
+      const res = isolatedGuiLoginRunner.cancel();
+      if (currentGuiAddToken) {
+        if (res?.ok) {
+          currentGuiAddToken.cancelled = true;
+        } else if (res?.code === 'NO_ACTIVE_ADD_ACCOUNT') {
+          currentGuiAddToken.cancelled = true;
+          return { ok: true, code: 'ADD_ACCOUNT_CANCELLED' };
+        }
       }
+      return res;
+    };
+    const cancelCli = () => {
+      const res = isolatedLoginRunner.cancel();
+      if (currentAddToken) {
+        if (res?.ok) {
+          currentAddToken.cancelled = true;
+        } else if (res?.code === 'NO_ACTIVE_ADD_ACCOUNT') {
+          currentAddToken.cancelled = true;
+          return { ok: true, code: 'ADD_ACCOUNT_CANCELLED' };
+        }
+      }
+      return res;
+    };
+
+    if (requestedPool === 'gui') return cancelGui();
+    if (requestedPool === 'cli') return cancelCli();
+    if (isolatedGuiLoginRunner.isInProgress?.() || currentGuiAddToken) {
+      return cancelGui();
     }
-    return res;
+    return cancelCli();
   }
 
   return {

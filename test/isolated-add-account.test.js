@@ -13,6 +13,7 @@ const {
   buildIsolatedEnv,
   createIsolatedAgyLoginRunner
 } = require('../src/isolated-agy-login');
+const { createIsolatedGuiLoginRunner } = require('../src/isolated-gui-login');
 const { formatErrorCode } = require('../src/i18n');
 
 function createMemoryStorage(pluginDir) {
@@ -594,6 +595,325 @@ test('addNewAccount cancellation race during credential extraction aborts Vault 
     assert.equal(fs.existsSync(createdHomes[0]), false, 'isolatedHome must be cleaned up');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('createIsolatedGuiLoginRunner launches isolated window, captures Jetski 2.x snapshot, handles cancel & window close', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-iso-gui-runner-'));
+  try {
+    const createdHomes = [];
+    const killedSignals = [];
+    const runner = createIsolatedGuiLoginRunner({
+      appPath: '/Applications/Antigravity.app',
+      skipBinaryCheck: true,
+      tmpDir: tmpRoot,
+      pollIntervalMs: 15,
+      stabilityMs: 25,
+      platform: 'darwin',
+      baseEnv: { PATH: '/usr/bin' },
+      spawn(bin, args, opts) {
+        assert.equal(bin, '/Applications/Antigravity.app/Contents/MacOS/Antigravity');
+        assert.ok(args.some((a) => a.startsWith('--user-data-dir=')));
+        assert.ok(args.includes('--no-first-run'));
+        assert.equal(opts.detached, true);
+        createdHomes.push(opts.env.HOME);
+
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.killed = false;
+        child.kill = (sig) => {
+          killedSignals.push(sig);
+          child.killed = true;
+          setImmediate(() => child.emit('close', 0));
+        };
+
+        setTimeout(() => {
+          const geminiDir = path.join(opts.env.HOME, '.gemini');
+          const agyDir = path.join(geminiDir, 'antigravity');
+          const appSupportDir = path.join(opts.env.HOME, 'Library', 'Application Support', 'Antigravity');
+          fs.mkdirSync(agyDir, { recursive: true });
+          fs.mkdirSync(appSupportDir, { recursive: true });
+          fs.writeFileSync(
+            path.join(geminiDir, 'jetski-standalone-oauth-token-unified'),
+            JSON.stringify({ token: { access_token: 'MOCK_AT', refresh_token: 'MOCK_RT' }, auth_method: 'consumer', unified: true, id_token_email: 'gui2@example.com' })
+          );
+          fs.writeFileSync(
+            path.join(agyDir, 'antigravity-oauth-token'),
+            JSON.stringify({ token: { access_token: 'MOCK_AT2', refresh_token: 'MOCK_RT2' }, auth_method: 'consumer', id_token_email: 'gui2@example.com' })
+          );
+          fs.writeFileSync(
+            path.join(geminiDir, 'google_accounts.json'),
+            JSON.stringify({ active: 'gui2@example.com', old: [] })
+          );
+          fs.writeFileSync(path.join(appSupportDir, 'credential-user-scope'), 'scope_mock_123456');
+        }, 20);
+        return child;
+      }
+    });
+
+    const okRes = await runner.run();
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.identity.email, 'gui2@example.com');
+    assert.equal(okRes.snapshot.kind, 'antigravity-gui-snapshot-v2');
+    assert.ok(okRes.snapshot.files.jetskiUnified);
+    assert.ok(okRes.snapshot.files.antigravityOauth);
+    assert.equal(okRes.snapshot.files.credentialUserScope, 'scope_mock_123456');
+    assert.ok(killedSignals.includes('SIGTERM'));
+    assert.equal(fs.existsSync(createdHomes[0]), false, 'isolatedHome must be cleaned up');
+
+    // Window closed before signing in -> ADD_ACCOUNT_CANCELLED
+    let closedHome = null;
+    const runnerClosed = createIsolatedGuiLoginRunner({
+      appPath: '/Applications/Antigravity.app',
+      skipBinaryCheck: true,
+      tmpDir: tmpRoot,
+      pollIntervalMs: 15,
+      stabilityMs: 25,
+      spawn(bin, args, opts) {
+        closedHome = opts.env.HOME;
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.kill = () => {};
+        setTimeout(() => child.emit('close', 0), 20);
+        return child;
+      }
+    });
+    const closedRes = await runnerClosed.run();
+    assert.equal(closedRes.ok, false);
+    assert.equal(closedRes.code, 'ADD_ACCOUNT_CANCELLED');
+    assert.equal(fs.existsSync(closedHome), false);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('accountSwitcher addNewAccount({ pool: "gui" }) uses isolated runner without cold-switch or overwriting activeAccountId', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-gui-add-iso-switcher-'));
+  try {
+    const storage = createMemoryStorage(tmpDir);
+    const guiVault = new Map();
+    const kc = {
+      ...createMockKeychain({}),
+      async probeGuiVaultSlot(slotId) {
+        return { exists: guiVault.has(slotId) };
+      },
+      async writeGuiVaultSlot({ slotId, secret }) {
+        guiVault.set(slotId, secret);
+        return { ok: true, slotId };
+      }
+    };
+    const spawnedJobs = [];
+    const switcher = createAccountSwitcher({
+      storage,
+      keychain: kc,
+      homeDir: tmpDir,
+      getSessionInfo: async () => ({ email: null, isRemoteSsh: false }),
+      spawnHelper: (jobFile) => {
+        spawnedJobs.push(jobFile);
+        return { spawned: true, pid: 1234 };
+      },
+      isolatedGuiLoginRunner: {
+        isInProgress: () => false,
+        cancel: () => ({ ok: false, code: 'NO_ACTIVE_ADD_ACCOUNT' }),
+        async run() {
+          return {
+            ok: true,
+            identity: { email: 'new-gui@example.com', name: 'New Gui' },
+            snapshot: {
+              version: 2,
+              kind: 'antigravity-gui-snapshot-v2',
+              files: {
+                jetskiUnified: '{"id_token_email":"new-gui@example.com"}',
+                antigravityOauth: '{"id_token_email":"new-gui@example.com"}',
+                googleAccounts: '{"active":"new-gui@example.com","old":[]}',
+                credentialUserScope: 'scope_12345678901'
+              }
+            }
+          };
+        }
+      }
+    });
+
+    // Seed an existing active GUI account
+    storage.writeJson('vault-meta.json', {
+      version: 2,
+      cli: { accounts: [], activeAccountId: null },
+      gui: {
+        accounts: [
+          {
+            id: 'acc_existing',
+            slotId: 'slot_existing',
+            email: 'primary@example.com',
+            label: 'Primary'
+          }
+        ],
+        activeAccountId: 'acc_existing'
+      }
+    });
+
+    const addRes = await switcher.addNewAccount({ pool: 'gui', label: 'Work GUI' });
+    assert.equal(addRes.ok, true);
+    assert.equal(addRes.mode, 'gui-add-isolated');
+    assert.equal(addRes.pool, 'gui');
+    assert.equal(addRes.account.email, 'new-gui@example.com');
+    assert.equal(addRes.account.label, 'Work GUI');
+    assert.equal(spawnedJobs.length, 0, 'Must NOT spawn cold-switch helper');
+    assert.equal(guiVault.has(addRes.account.slotId), true);
+
+    const meta = storage.readJson('vault-meta.json', null).data;
+    assert.equal(meta.gui.activeAccountId, 'acc_existing', 'Must preserve active GUI account id');
+    assert.equal(meta.gui.accounts.length, 2);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('createIsolatedGuiLoginRunner captures isolated macOS keychain antigravity-unified when disk token file is absent', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-iso-gui-kc-'));
+  try {
+    const payload = JSON.stringify({
+      token: { access_token: 'MOCK_AT_KC', refresh_token: 'MOCK_RT_KC' },
+      auth_method: 'consumer',
+      unified: true,
+      id_token_email: 'kc-gui@example.com'
+    });
+    const encoded = `go-keyring-base64:${Buffer.from(payload, 'utf8').toString('base64')}`;
+    const createdHomes = [];
+    let kcWritten = false;
+
+    const runner = createIsolatedGuiLoginRunner({
+      appPath: '/Applications/Antigravity.app',
+      securityBin: '/mock/bin/security',
+      skipBinaryCheck: true,
+      tmpDir: tmpRoot,
+      pollIntervalMs: 15,
+      stabilityMs: 25,
+      platform: 'darwin',
+      baseEnv: { PATH: '/usr/bin' },
+      spawn(bin, args, opts) {
+        createdHomes.push(opts.env.HOME);
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.killed = false;
+        child.kill = () => {
+          child.killed = true;
+          setImmediate(() => child.emit('close', 0));
+        };
+        setTimeout(() => {
+          const appSupportDir = path.join(opts.env.HOME, 'Library', 'Application Support', 'Antigravity');
+          fs.mkdirSync(appSupportDir, { recursive: true });
+          fs.writeFileSync(path.join(appSupportDir, 'credential-user-scope'), 'scope_kc_12345678');
+          kcWritten = true;
+        }, 20);
+        return child;
+      },
+      securitySpawn(bin, args, opts) {
+        const { PassThrough } = require('node:stream');
+        const child = new EventEmitter();
+        child.stdin = new PassThrough();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.kill = () => {};
+        let input = '';
+        child.stdin.on('data', (c) => { input += String(c); });
+        child.stdin.on('end', () => {
+          void opts;
+          if (kcWritten && input.includes('find-generic-password') && input.includes('antigravity-unified')) {
+            child.stdout.end(`${encoded}\n`);
+            child.stderr.end();
+            child.emit('close', 0);
+            return;
+          }
+          child.stdout.end();
+          child.stderr.end();
+          child.emit('close', 0);
+        });
+        return child;
+      }
+    });
+
+    const res = await runner.run();
+    assert.equal(res.ok, true);
+    assert.equal(res.identity.email, 'kc-gui@example.com');
+    assert.equal(res.snapshot.kind, 'antigravity-gui-snapshot-v2');
+    assert.equal(res.snapshot.keychainUnifiedSecret, encoded);
+    assert.equal(res.snapshot.files.credentialUserScope, 'scope_kc_12345678');
+    assert.equal(fs.existsSync(createdHomes[0]), false, 'isolatedHome must be cleaned up');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('getState and saveCurrentAccount sync real tier from GetUserStatus when email matches', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-tier-sync-'));
+  try {
+    const geminiDir = path.join(tmpDir, '.gemini');
+    fs.mkdirSync(geminiDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(geminiDir, 'jetski-standalone-oauth-token-unified'),
+      JSON.stringify({
+        token: { access_token: 'AT', refresh_token: 'RT' },
+        auth_method: 'consumer',
+        unified: true,
+        id_token_email: 'pro-user@example.com'
+      })
+    );
+
+    const storage = createMemoryStorage(tmpDir);
+    storage.writeJson('vault-meta.json', {
+      version: 2,
+      cli: {
+        accounts: [
+          { id: 'cli_1', slotId: 'slot_c1', email: 'pro-user@example.com', label: 'Pro CLI', tier: 'standard' },
+          { id: 'cli_2', slotId: 'slot_c2', email: 'other@example.com', label: 'Other CLI', tier: 'standard' }
+        ],
+        activeAccountId: 'cli_1'
+      },
+      gui: {
+        accounts: [
+          { id: 'gui_1', slotId: 'slot_g1', email: 'pro-user@example.com', label: 'Pro GUI', tier: 'standard' },
+          { id: 'gui_2', slotId: 'slot_g2', email: 'other@example.com', label: 'Other GUI', tier: 'standard' }
+        ],
+        activeAccountId: 'gui_1'
+      }
+    });
+
+    const guiVault = new Map();
+    const kc = {
+      ...createMockKeychain({}),
+      async probeGuiVaultSlot(slotId) { return { exists: guiVault.has(slotId) }; },
+      async writeGuiVaultSlot({ slotId, secret }) { guiVault.set(slotId, secret); return { ok: true, slotId }; }
+    };
+
+    let currentTier = 'PRO';
+    const switcher = createAccountSwitcher({
+      storage,
+      keychain: kc,
+      homeDir: tmpDir,
+      getSessionInfo: async () => ({ email: 'pro-user@example.com', tier: currentTier, isRemoteSsh: false })
+    });
+
+    const state = await switcher.getState();
+    assert.equal(state.gui.activeSession.tier, 'PRO');
+    assert.equal(state.cli.activeSession.tier, 'PRO');
+    assert.equal(state.cli.accounts.find((a) => a.id === 'cli_1').tier, 'PRO');
+    assert.equal(state.gui.accounts.find((a) => a.id === 'gui_1').tier, 'PRO');
+    assert.equal(state.cli.accounts.find((a) => a.id === 'cli_2').tier, 'standard');
+    assert.equal(state.gui.accounts.find((a) => a.id === 'gui_2').tier, 'standard');
+
+    // Saving GUI account also persists matched RPC tier
+    currentTier = 'ULTRA';
+    const saveRes = await switcher.saveCurrentAccount({ pool: 'gui' });
+    assert.equal(saveRes.ok, true);
+    assert.equal(saveRes.account.tier, 'ULTRA');
+    const persisted = storage.readJson('vault-meta.json', null).data;
+    assert.equal(persisted.gui.accounts.find((a) => a.id === 'gui_1').tier, 'ULTRA');
+    assert.equal(persisted.gui.accounts.find((a) => a.id === 'gui_2').tier, 'standard');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
 

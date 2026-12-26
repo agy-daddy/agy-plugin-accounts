@@ -381,3 +381,40 @@ test('renderer displays dual-app overview, multiple accounts, localized per-app 
     renderer.dispose();
   }
 });
+
+test('normalizeDisplayTier filters placeholders/unspecified enums and formats internal tier enums', () => {
+  const { normalizeDisplayTier } = require('../src/i18n');
+  assert.equal(normalizeDisplayTier(''), null);
+  assert.equal(normalizeDisplayTier(null), null);
+  assert.equal(normalizeDisplayTier('standard'), null);
+  assert.equal(normalizeDisplayTier('STANDARD'), null);
+  assert.equal(normalizeDisplayTier('TEAMS_TIER_UNSPECIFIED'), null);
+  assert.equal(normalizeDisplayTier('UNKNOWN'), null);
+  assert.equal(normalizeDisplayTier('TEAMS_TIER_PRO'), 'Pro');
+  assert.equal(normalizeDisplayTier('TEAMS_TIER_ULTRA'), 'Ultra');
+  assert.equal(normalizeDisplayTier('g1-ultra-tier'), 'Ultra');
+  assert.equal(normalizeDisplayTier('g1-pro-tier'), 'Pro');
+  assert.equal(normalizeDisplayTier('TEAMS_TIER_TEAMS'), 'Teams');
+  assert.equal(normalizeDisplayTier('TEAMS_TIER_ENTERPRISE'), 'Enterprise');
+  assert.equal(normalizeDisplayTier('TEAMS_TIER_FREE'), 'Free');
+  assert.equal(normalizeDisplayTier('TEAMS_TIER_BUSINESS'), 'Business');
+  assert.equal(normalizeDisplayTier('Google AI Ultra'), 'Google AI Ultra');
+});
+
+test('resolveAccentHex and settings.schema.json support neutral default, presets, and custom hex override', () => {
+  const { resolveAccentHex } = require('../src/renderer');
+  const schema = require('../settings.schema.json');
+  const keys = schema.fields.map((f) => f.key);
+  assert.ok(keys.includes('accentPreset'));
+  assert.ok(keys.includes('accentCustomHex'));
+
+  assert.equal(resolveAccentHex({}), null);
+  assert.equal(resolveAccentHex({ accentPreset: 'neutral' }), null);
+  assert.equal(resolveAccentHex({ accentPreset: 'blue' }), '#3b82f6');
+  assert.equal(resolveAccentHex({ accentPreset: 'violet' }), '#8b5cf6');
+  assert.equal(resolveAccentHex({ accentPreset: 'emerald' }), '#10b981');
+  assert.equal(resolveAccentHex({ accentPreset: 'amber' }), '#f59e0b');
+  assert.equal(resolveAccentHex({ accentPreset: 'blue', accentCustomHex: '#F0A' }), '#ff00aa');
+  assert.equal(resolveAccentHex({ accentPreset: 'blue', accentCustomHex: '#123456' }), '#123456');
+  assert.equal(resolveAccentHex({ accentPreset: 'emerald', accentCustomHex: 'invalid' }), '#10b981');
+});
