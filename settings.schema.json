@@ -98,6 +98,48 @@
         "zh-CN": "等待 Antigravity 主进程与 language_server 退出的最长时间",
         "en": "Max wait time for Antigravity and language_server processes to exit"
       }
+    },
+    {
+      "key": "accentPreset",
+      "type": "enum",
+      "default": "neutral",
+      "group": {
+        "zh-CN": "外观与配色",
+        "en": "Appearance & Palette"
+      },
+      "options": [
+        { "value": "neutral", "label": { "zh-CN": "默认中性", "en": "Default Neutral" } },
+        { "value": "blue", "label": { "zh-CN": "钴蓝", "en": "Cobalt Blue" } },
+        { "value": "violet", "label": { "zh-CN": "淡紫", "en": "Soft Violet" } },
+        { "value": "emerald", "label": { "zh-CN": "翠绿", "en": "Emerald" } },
+        { "value": "amber", "label": { "zh-CN": "琥珀", "en": "Amber" } }
+      ],
+      "label": {
+        "zh-CN": "面板强调色预设",
+        "en": "Panel accent preset"
+      },
+      "description": {
+        "zh-CN": "仅作用于当前筛选态、主操作按钮、激活卡片描边与状态圆点，保持整体低噪",
+        "en": "Applies softly to the active filter, primary button, active card border, and status dot"
+      }
+    },
+    {
+      "key": "accentCustomHex",
+      "type": "string",
+      "default": "",
+      "group": {
+        "zh-CN": "外观与配色",
+        "en": "Appearance & Palette"
+      },
+      "placeholder": "#3b82f6",
+      "label": {
+        "zh-CN": "自定义强调色 (HEX)",
+        "en": "Custom accent color (HEX)"
+      },
+      "description": {
+        "zh-CN": "填写有效的 HEX 颜色（如 #3b82f6）将优先覆盖预设强调色；留空使用预设",
+        "en": "A valid HEX color (e.g. #3b82f6) overrides the preset; leave empty to use the preset"
+      }
     }
   ],
   "actions": [

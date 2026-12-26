@@ -400,3 +400,21 @@ test('normalizeDisplayTier filters placeholders/unspecified enums and formats in
   assert.equal(normalizeDisplayTier('TEAMS_TIER_BUSINESS'), 'Business');
   assert.equal(normalizeDisplayTier('Google AI Ultra'), 'Google AI Ultra');
 });
+
+test('resolveAccentHex and settings.schema.json support neutral default, presets, and custom hex override', () => {
+  const { resolveAccentHex } = require('../src/renderer');
+  const schema = require('../settings.schema.json');
+  const keys = schema.fields.map((f) => f.key);
+  assert.ok(keys.includes('accentPreset'));
+  assert.ok(keys.includes('accentCustomHex'));
+
+  assert.equal(resolveAccentHex({}), null);
+  assert.equal(resolveAccentHex({ accentPreset: 'neutral' }), null);
+  assert.equal(resolveAccentHex({ accentPreset: 'blue' }), '#3b82f6');
+  assert.equal(resolveAccentHex({ accentPreset: 'violet' }), '#8b5cf6');
+  assert.equal(resolveAccentHex({ accentPreset: 'emerald' }), '#10b981');
+  assert.equal(resolveAccentHex({ accentPreset: 'amber' }), '#f59e0b');
+  assert.equal(resolveAccentHex({ accentPreset: 'blue', accentCustomHex: '#F0A' }), '#ff00aa');
+  assert.equal(resolveAccentHex({ accentPreset: 'blue', accentCustomHex: '#123456' }), '#123456');
+  assert.equal(resolveAccentHex({ accentPreset: 'emerald', accentCustomHex: 'invalid' }), '#10b981');
+});

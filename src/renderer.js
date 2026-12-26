@@ -11,8 +11,84 @@ const {
 } = require('./i18n');
 
 const DEFAULT_SETTINGS = Object.freeze({
-  showTopbarBadge: true
+  showTopbarBadge: true,
+  accentPreset: 'neutral',
+  accentCustomHex: ''
 });
+
+const ACCENT_PRESET_HEX = Object.freeze({
+  neutral: null,
+  blue: '#3b82f6',
+  violet: '#8b5cf6',
+  emerald: '#10b981',
+  amber: '#f59e0b'
+});
+
+/**
+ * Normalize a #RGB or #RRGGBB hex color string.
+ * @param {unknown} raw
+ * @returns {string | null}
+ */
+function normalizeAccentHex(raw) {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(clean)) return clean.toLowerCase();
+  if (/^#[0-9a-fA-F]{3}$/.test(clean)) {
+    const r = clean[1];
+    const g = clean[2];
+    const b = clean[3];
+    return `#${r}${r}${g}${g}${b}${b}`.toLowerCase();
+  }
+  return null;
+}
+
+/**
+ * Convert a normalized #RRGGBB color into rgba().
+ * @param {string} hex
+ * @param {number} alpha
+ * @returns {string}
+ */
+function hexToRgba(hex, alpha) {
+  const n = parseInt(hex.slice(1), 16);
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+}
+
+/**
+ * Resolve the active accent hex color from plugin settings (null = calm neutral default).
+ * @param {Record<string, any> | null | undefined} currentSettings
+ * @returns {string | null}
+ */
+function resolveAccentHex(currentSettings) {
+  if (!currentSettings || typeof currentSettings !== 'object') return null;
+  const custom = normalizeAccentHex(currentSettings.accentCustomHex);
+  if (custom) return custom;
+  const preset = typeof currentSettings.accentPreset === 'string'
+    ? currentSettings.accentPreset.trim().toLowerCase()
+    : 'neutral';
+  if (Object.prototype.hasOwnProperty.call(ACCENT_PRESET_HEX, preset)) {
+    return ACCENT_PRESET_HEX[preset];
+  }
+  return null;
+}
+
+/**
+ * Apply configured accent CSS variables onto the panel root element.
+ * @param {any} rootEl
+ * @param {Record<string, any> | null | undefined} currentSettings
+ */
+function applyAccentTokens(rootEl, currentSettings) {
+  const setProp = rootEl?.style?.setProperty;
+  if (typeof setProp !== 'function') return;
+  const accentHex = resolveAccentHex(currentSettings);
+  if (!accentHex) return;
+  rootEl.style.setProperty('--agy-acc-accent', accentHex);
+  rootEl.style.setProperty('--agy-acc-accent-border', hexToRgba(accentHex, 0.45));
+  rootEl.style.setProperty('--agy-acc-accent-bg', hexToRgba(accentHex, 0.14));
+  rootEl.style.setProperty('--agy-acc-accent-bg-soft', hexToRgba(accentHex, 0.05));
+}
 
 const ACCOUNTS_ICON_SVG =
   '<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' +
@@ -691,11 +767,13 @@ async function mount(ctx) {
     const isActive = isGui ? Boolean(entry.isGuiActive) : Boolean(entry.isCliActive);
     const appShort = t(locale, isGui ? 'app.guiShort' : 'app.cliShort');
 
-    const row = createEl(doc, 'div', 'agy-acc-app-row', null, { 'data-app-row': pool });
+    const rowCls = !record && !isActive ? 'agy-acc-app-row agy-acc-app-row--empty' : 'agy-acc-app-row';
+    const row = createEl(doc, 'div', rowCls, null, { 'data-app-row': pool });
     const info = createEl(doc, 'div', 'agy-acc-app-row-info');
     info.appendChild(createEl(doc, 'span', `agy-acc-app-badge agy-acc-app-badge--${pool}`, appShort));
 
     if (isActive) {
+      info.appendChild(createEl(doc, 'span', 'agy-acc-dot agy-acc-dot--on'));
       info.appendChild(createEl(doc, 'span', 'agy-acc-pill agy-acc-pill--active', t(locale, 'pill.active')));
     }
     if (record) {
@@ -714,7 +792,7 @@ async function mount(ctx) {
       const swBtn = createEl(
         doc,
         'button',
-        'agy-acc-btn agy-acc-btn--compact agy-acc-btn--primary',
+        'agy-acc-btn agy-acc-btn--compact',
         t(locale, isGui ? 'action.switchGui' : 'action.switchCli'),
         { 'data-action': `switch-${pool}` }
       );
@@ -749,7 +827,7 @@ async function mount(ctx) {
       const delBtn = createEl(
         doc,
         'button',
-        'agy-acc-btn agy-acc-btn--compact agy-acc-btn--danger',
+        'agy-acc-btn agy-acc-btn--compact agy-acc-btn--ghost-danger',
         t(locale, 'action.delete'),
         { 'data-action': `delete-${pool}` }
       );
@@ -795,6 +873,12 @@ async function mount(ctx) {
     const isGuiDbMissing = gui.dbExists === false;
 
     const root = createEl(doc, 'div', 'agy-acc-root');
+    const effectiveSettings = {
+      ...DEFAULT_SETTINGS,
+      ...(vaultState?.settings || {}),
+      ...(settings || {})
+    };
+    applyAccentTokens(root, effectiveSettings);
 
     // 1. Remote SSH notice
     if (isSsh) {
@@ -1284,6 +1368,9 @@ async function mount(ctx) {
   const stopSettings = ctx.settings?.onChange?.((/** @type {any} */ nextValues) => {
     settings = { ...DEFAULT_SETTINGS, ...(nextValues || {}) };
     syncUnit();
+    if (!disposed && popBodyEl) {
+      renderBody();
+    }
   });
 
   disposers.push(
@@ -1328,5 +1415,6 @@ module.exports = {
   mount,
   dispose,
   buildUnifiedAccountEntries,
-  normalizeStatePayload
+  normalizeStatePayload,
+  resolveAccentHex
 };

@@ -13,7 +13,9 @@ const DEFAULT_SETTINGS = Object.freeze({
   preserveOnboardingPerAccount: true,
   launcherCommand: 'agy-daddy',
   antigravityAppPath: '/Applications/Antigravity.app',
-  coldStopTimeoutSec: 15
+  coldStopTimeoutSec: 15,
+  accentPreset: 'neutral',
+  accentCustomHex: ''
 });
 
 const PANEL_REQUEST_TTL_MS = 30000;
