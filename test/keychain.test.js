@@ -142,6 +142,14 @@ test('extractEmbeddedIdentity unpacks go-keyring-base64: prefix in memory withou
 
   assert.deepEqual(extractEmbeddedIdentity('go-keyring-base64:'), { email: null, sub: null });
   assert.deepEqual(extractEmbeddedIdentity('go-keyring-base64:!!!invalid!!!'), { email: null, sub: null });
+
+  const agyUnifiedPayload = `go-keyring-base64:${Buffer.from(JSON.stringify({
+    token: { access_token: 'mock_at', refresh_token: 'mock_rt' },
+    auth_method: 'oauth',
+    unified: true,
+    id_token_email: 'User@Example.com'
+  }), 'utf8').toString('base64')}`;
+  assert.deepEqual(extractEmbeddedIdentity(agyUnifiedPayload), { email: 'user@example.com', sub: null });
 });
 
 test('macOS keychain adapter probes without -w, guards identity mismatch, and never puts secrets in argv', async () => {
@@ -535,4 +543,42 @@ test('writeGuiVaultSlot short-circuits on missing default keychain, skips identi
   ]);
   assert.ok(results.every((r) => r.ok));
   assert.equal(maxConcurrentWrites, 1);
+});
+
+test('macOS keychain adapter prefers antigravity-unified, falls back to antigravity, and restores both slots', async () => {
+  const unifiedSecret = JSON.stringify({ email: 'unified@example.com', refresh_token: 'rt_unified' });
+  const legacySecret = JSON.stringify({ email: 'legacy@example.com', refresh_token: 'rt_legacy' });
+  const store = new Map([
+    ['gemini\0antigravity-unified', { secret: unifiedSecret, label: 'antigravity-unified' }],
+    ['gemini\0antigravity', { secret: legacySecret, label: 'antigravity' }]
+  ]);
+  const mock = createMockSecuritySpawn(store);
+  const kc = createKeychainAdapter({ platform: 'darwin', spawn: mock.spawn });
+
+  const probe = await kc.probeOfficialSlot();
+  assert.equal(probe.exists, true);
+  assert.equal(probe.account, 'antigravity-unified');
+
+  const id = await kc.probeOfficialIdentity();
+  assert.equal(id.ok, true);
+  assert.equal(id.email, 'unified@example.com');
+  assert.equal(id.account, 'antigravity-unified');
+
+  const backup = await kc.backupOfficialToVault({ slotId: 'slot_unified', label: 'Unified' });
+  assert.equal(backup.ok, true);
+  assert.equal(store.get('agy-daddy-accounts\0slot_unified')?.secret, unifiedSecret);
+
+  // Restore writes to both antigravity-unified and antigravity
+  store.delete('gemini\0antigravity-unified');
+  store.delete('gemini\0antigravity');
+  const restore = await kc.restoreVaultToOfficial({ slotId: 'slot_unified' });
+  assert.equal(restore.ok, true);
+  assert.equal(store.get('gemini\0antigravity-unified')?.secret, unifiedSecret);
+  assert.equal(store.get('gemini\0antigravity')?.secret, unifiedSecret);
+
+  // Delete removes both official slots
+  const del = await kc.deleteOfficialSlot();
+  assert.equal(del.ok, true);
+  assert.equal(store.has('gemini\0antigravity-unified'), false);
+  assert.equal(store.has('gemini\0antigravity'), false);
 });

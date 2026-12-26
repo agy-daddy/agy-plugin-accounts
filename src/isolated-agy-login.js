@@ -4,8 +4,14 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
-const { extractEmbeddedIdentity, decodeSecurityPasswordOutput, runSecurityInteractive } = require('./keychain/macos');
-const { OFFICIAL_SERVICE, OFFICIAL_ACCOUNT } = require('./keychain/constants');
+const crypto = require('node:crypto');
+const {
+  extractEmbeddedIdentity,
+  decodeSecurityPasswordOutput,
+  formatInteractiveArg,
+  runSecurityInteractive
+} = require('./keychain/macos');
+const { OFFICIAL_SERVICE, OFFICIAL_ACCOUNTS } = require('./keychain/constants');
 
 const DEFAULT_LOGIN_TIMEOUT_MS = 120_000;
 const KILL_GRACE_MS = 1500;
@@ -113,7 +119,10 @@ function findTokenPayloadInObject(obj, depth = 0) {
     typeof obj.refresh_token === 'string' ||
     typeof obj.access_token === 'string' ||
     typeof obj.id_token === 'string' ||
-    typeof obj.idToken === 'string'
+    typeof obj.idToken === 'string' ||
+    (obj.token &&
+      typeof obj.token === 'object' &&
+      (typeof obj.token.refresh_token === 'string' || typeof obj.token.access_token === 'string'))
   ) {
     return JSON.stringify(obj);
   }
@@ -164,6 +173,63 @@ function collectJsonFiles(fsMod, dirPath, depth = 0, out = []) {
   return out;
 }
 
+/**
+ * Pre-create a throwaway macOS keychain inside `isolatedHome` so `agy login`
+ * can store `antigravity-unified` silently without triggering the system
+ * "no default keychain found" dialog or touching the user's real keychain.
+ */
+async function prepareIsolatedKeychain(isolatedHome, options = {}) {
+  const platform = options.platform || process.platform;
+  if (platform !== 'darwin') {
+    return { ok: false, skipped: true };
+  }
+  if (options.skipIsolatedKeychain === true) {
+    return { ok: false, skipped: true };
+  }
+  if (options.spawn && !options.securitySpawn && !options.securityBin) {
+    return { ok: false, skipped: true };
+  }
+
+  const fsMod = options.fs || fs;
+  const kcDir = path.join(isolatedHome, 'Library', 'Keychains');
+  const prefsDir = path.join(isolatedHome, 'Library', 'Preferences');
+  fsMod.mkdirSync(kcDir, { recursive: true, mode: 0o700 });
+  fsMod.mkdirSync(prefsDir, { recursive: true, mode: 0o700 });
+
+  let realIsoHome = isolatedHome;
+  try {
+    if (typeof fsMod.realpathSync === 'function') {
+      realIsoHome = fsMod.realpathSync(isolatedHome);
+    }
+  } catch {
+    realIsoHome = isolatedHome;
+  }
+
+  const kcPath = path.join(realIsoHome, 'Library', 'Keychains', 'login.keychain-db');
+  const ephemeralPass = crypto.randomBytes(24).toString('hex');
+  const env = {
+    PATH: process.env.PATH || '/usr/bin:/bin:/usr/sbin:/sbin',
+    HOME: isolatedHome
+  };
+
+  try {
+    const res = await runSecurityInteractive([
+      `create-keychain -p ${formatInteractiveArg(ephemeralPass)} ${formatInteractiveArg(kcPath)}`,
+      `set-keychain-settings ${formatInteractiveArg(kcPath)}`,
+      `list-keychains -d user -s ${formatInteractiveArg(kcPath)}`,
+      `default-keychain -d user -s ${formatInteractiveArg(kcPath)}`
+    ], {
+      spawn: options.securitySpawn || cp.spawn,
+      securityBin: options.securityBin,
+      env,
+      timeoutMs: 5000
+    });
+    return { ok: res.code === 0, kcPath };
+  } catch {
+    return { ok: false };
+  }
+}
+
 async function readSecretFromIsolatedKeychain(isolatedHome, options = {}) {
   const spawnFn = options.spawn || cp.spawn;
   const securityBin = options.securityBin;
@@ -184,31 +250,33 @@ async function readSecretFromIsolatedKeychain(isolatedHome, options = {}) {
   }
 
   const targetKc = kcFiles[0] || '';
+  const env = {
+    PATH: process.env.PATH || '/usr/bin:/bin:/usr/sbin:/sbin',
+    HOME: isolatedHome
+  };
   const escapedSvc = `"${OFFICIAL_SERVICE}"`;
-  const escapedAcc = `"${OFFICIAL_ACCOUNT}"`;
-  const cmd = targetKc
-    ? `find-generic-password -s ${escapedSvc} -a ${escapedAcc} -w "${targetKc.replace(/"/g, '\\"')}"`
-    : `find-generic-password -s ${escapedSvc} -a ${escapedAcc} -w`;
 
-  const origHome = process.env.HOME;
-  try {
-    // Scope security invocation to isolatedHome; never read real user keychain
-    const res = await runSecurityInteractive([cmd], {
-      spawn: (bin, args, spawnOpts) => spawnFn(bin, args, {
-        ...spawnOpts,
-        env: { ...(spawnOpts?.env || {}), HOME: isolatedHome }
-      }),
-      securityBin,
-      timeoutMs: 5000
-    });
-    if (res.code === 0 && res.stdout) {
-      const secret = decodeSecurityPasswordOutput(res.stdout.replace(/\r?\n$/, ''));
-      if (secret) return secret;
+  for (const account of OFFICIAL_ACCOUNTS) {
+    const escapedAcc = `"${account}"`;
+    const cmd = targetKc
+      ? `find-generic-password -s ${escapedSvc} -a ${escapedAcc} -w "${targetKc.replace(/"/g, '\\"')}"`
+      : `find-generic-password -s ${escapedSvc} -a ${escapedAcc} -w`;
+
+    try {
+      // Scope security invocation to isolatedHome; never read real user keychain
+      const res = await runSecurityInteractive([cmd], {
+        spawn: spawnFn,
+        securityBin,
+        env,
+        timeoutMs: 5000
+      });
+      if (res.code === 0 && res.stdout) {
+        const secret = decodeSecurityPasswordOutput(res.stdout.replace(/\r?\n$/, ''));
+        if (secret) return secret;
+      }
+    } catch {
+      // Try next account name or fall back to file token storage scan
     }
-  } catch {
-    // Fall back to file token storage scan
-  } finally {
-    if (origHome !== undefined) process.env.HOME = origHome;
   }
   return null;
 }
@@ -339,6 +407,8 @@ function createIsolatedAgyLoginRunner(options = {}) {
       fsMod.mkdirSync(path.join(isolatedHome, '.config'), { recursive: true, mode: 0o700 });
       fsMod.mkdirSync(path.join(isolatedHome, '.local', 'share'), { recursive: true, mode: 0o700 });
       fsMod.mkdirSync(path.join(isolatedHome, '.cache'), { recursive: true, mode: 0o700 });
+
+      await prepareIsolatedKeychain(isolatedHome, options);
 
       const env = buildIsolatedEnv(isolatedHome, options.baseEnv || process.env);
       const timeoutMs = runOpts.timeoutMs || defaultTimeoutMs;
@@ -493,6 +563,7 @@ function createIsolatedAgyLoginRunner(options = {}) {
 module.exports = {
   resolveAgyBinary,
   buildIsolatedEnv,
+  prepareIsolatedKeychain,
   extractIsolatedCredential,
   createIsolatedAgyLoginRunner,
   normalizeVaultSecret,
