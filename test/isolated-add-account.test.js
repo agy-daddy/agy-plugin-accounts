@@ -536,6 +536,7 @@ test('addNewAccount cancellation race during credential extraction aborts Vault 
 
     const runner = createIsolatedAgyLoginRunner({
       agyBin: '/mock/bin/agy',
+      securityBin: '/mock/bin/security',
       skipBinaryCheck: true,
       tmpDir: tmpRoot,
       spawn(_bin, _args, opts) {
@@ -590,6 +591,73 @@ test('addNewAccount cancellation race during credential extraction aborts Vault 
     assert.equal(addRes.code, 'ADD_ACCOUNT_CANCELLED');
     assert.equal(writeVaultCalls, 0, 'writeVaultSlot must not be called after cancellation during extraction');
     assert.deepEqual(storage.readJson('vault-meta.json', null).data, metaBefore, 'vault-meta.json must remain unchanged');
+    assert.equal(fs.existsSync(createdHomes[0]), false, 'isolatedHome must be cleaned up');
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('createIsolatedAgyLoginRunner pre-creates isolated macOS keychain and extracts antigravity-unified', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-iso-kc-precreate-'));
+  try {
+    const securityCalls = [];
+    const createdHomes = [];
+    const payload = makeFakeTokenPayload('unified-user@example.com', 'UNIFIED_REFRESH_TOKEN');
+    const encoded = `go-keyring-base64:${Buffer.from(payload, 'utf8').toString('base64')}`;
+
+    const runner = createIsolatedAgyLoginRunner({
+      agyBin: '/mock/bin/agy',
+      securityBin: '/mock/bin/security',
+      skipBinaryCheck: true,
+      tmpDir: tmpRoot,
+      platform: 'darwin',
+      baseEnv: { PATH: '/usr/bin' },
+      spawn(bin, args, opts) {
+        assert.equal(bin, '/mock/bin/agy');
+        assert.deepEqual(args, ['login']);
+        createdHomes.push(opts.env.HOME);
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.kill = () => {};
+        setTimeout(() => child.emit('close', 0), 5);
+        return child;
+      },
+      securitySpawn(bin, args, opts) {
+        const child = new EventEmitter();
+        const { PassThrough } = require('node:stream');
+        child.stdin = new PassThrough();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.kill = () => {};
+        let input = '';
+        child.stdin.on('data', (c) => { input += String(c); });
+        child.stdin.on('end', () => {
+          securityCalls.push({ bin, args, envHome: opts?.env?.HOME, input });
+          if (input.includes('find-generic-password') && input.includes('antigravity-unified')) {
+            child.stdout.end(`${encoded}\n`);
+            child.stderr.end();
+            child.emit('close', 0);
+            return;
+          }
+          child.stdout.end();
+          child.stderr.end();
+          child.emit('close', 0);
+        });
+        return child;
+      }
+    });
+
+    const res = await runner.run();
+    assert.equal(res.ok, true);
+    assert.equal(res.identity.email, 'unified-user@example.com');
+    assert.equal(res.secret, encoded);
+    assert.ok(securityCalls.length >= 2);
+    assert.ok(securityCalls[0].input.includes('create-keychain -p '));
+    assert.ok(securityCalls[0].input.includes('set-keychain-settings '));
+    assert.ok(securityCalls[0].input.includes('list-keychains -d user -s '));
+    assert.ok(securityCalls[0].input.includes('default-keychain -d user -s '));
+    assert.equal(securityCalls[0].envHome, createdHomes[0]);
     assert.equal(fs.existsSync(createdHomes[0]), false, 'isolatedHome must be cleaned up');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });

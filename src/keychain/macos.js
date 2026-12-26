@@ -7,6 +7,8 @@ const zlib = require('node:zlib');
 const {
   OFFICIAL_SERVICE,
   OFFICIAL_ACCOUNT,
+  OFFICIAL_UNIFIED_ACCOUNT,
+  OFFICIAL_ACCOUNTS,
   VAULT_SERVICE,
   GUI_VAULT_SERVICE,
   SECURITY_BIN
@@ -209,11 +211,19 @@ function extractEmbeddedIdentity(rawSecret) {
     if (parsed && typeof parsed === 'object') {
       const directEmail =
         normalizeEmail(parsed.email) ||
+        normalizeEmail(parsed.id_token_email) ||
+        normalizeEmail(parsed.idTokenEmail) ||
         normalizeEmail(parsed.userEmail) ||
         normalizeEmail(parsed.account) ||
         normalizeEmail(parsed.user?.email) ||
-        normalizeEmail(parsed.userInfo?.email);
-      const idClaims = decodeJwtPayload(parsed.id_token || parsed.idToken);
+        normalizeEmail(parsed.userInfo?.email) ||
+        normalizeEmail(parsed.token?.email);
+      const idClaims = decodeJwtPayload(
+        parsed.id_token ||
+        parsed.idToken ||
+        parsed.token?.id_token ||
+        parsed.token?.idToken
+      );
       const email = directEmail || normalizeEmail(idClaims?.email) || null;
       const sub =
         (typeof parsed.sub === 'string' && parsed.sub.trim()) ||
@@ -251,7 +261,7 @@ function runSecurityInteractive(lines, options = {}) {
     let stderr = '';
     const child = spawnFn(securityBin, ['-i'], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: {
+      env: options.env || {
         PATH: process.env.PATH || '/usr/bin:/bin:/usr/sbin:/sbin',
         HOME: process.env.HOME || ''
       }
@@ -795,25 +805,58 @@ function createMacosKeychainAdapter(options = {}) {
     supported: true,
     probeUnlockCapabilities,
     unlockKeychain,
-    probeOfficialSlot() {
-      return probeSlot(OFFICIAL_SERVICE, OFFICIAL_ACCOUNT);
+    async probeOfficialSlot() {
+      let lastRes = { exists: false };
+      for (const account of OFFICIAL_ACCOUNTS) {
+        const res = await probeSlot(OFFICIAL_SERVICE, account);
+        if (res.exists) return { ...res, account };
+        if (res.code === 'KEYCHAIN_NO_DEFAULT' || res.code === 'KEYCHAIN_LOCKED') {
+          return res;
+        }
+        lastRes = res;
+      }
+      return lastRes;
     },
     probeVaultSlot(slotId) {
       return probeSlot(VAULT_SERVICE, slotId);
     },
     async probeOfficialIdentity() {
-      const readRes = await readSecretInMemory(OFFICIAL_SERVICE, OFFICIAL_ACCOUNT);
-      if (!readRes.ok) return { ok: false, code: readRes.code, error: readRes.error };
-      const identity = extractEmbeddedIdentity(readRes.secret);
-      return { ok: true, ...identity };
+      let lastErr = null;
+      for (const account of OFFICIAL_ACCOUNTS) {
+        const readRes = await readSecretInMemory(OFFICIAL_SERVICE, account);
+        if (readRes.ok) {
+          const identity = extractEmbeddedIdentity(readRes.secret);
+          return { ok: true, ...identity, account };
+        }
+        if (readRes.code !== 'KEYCHAIN_ITEM_NOT_FOUND') {
+          return { ok: false, code: readRes.code, error: readRes.error };
+        }
+        lastErr = readRes;
+      }
+      return {
+        ok: false,
+        code: lastErr?.code || 'KEYCHAIN_ITEM_NOT_FOUND',
+        error: lastErr?.error || 'Official keychain item not found'
+      };
     },
     /**
      * @param {{ slotId?: string, expectedEmail?: string | null, label?: string | null }} [opts]
      */
     async backupOfficialToVault({ slotId, expectedEmail = null, label = null } = {}) {
       const safeSlot = validateKeychainToken(slotId, 'slotId');
-      const readRes = await readSecretInMemory(OFFICIAL_SERVICE, OFFICIAL_ACCOUNT);
-      if (!readRes.ok) return readRes;
+      let readRes = null;
+      for (const account of OFFICIAL_ACCOUNTS) {
+        const attempt = await readSecretInMemory(OFFICIAL_SERVICE, account);
+        if (attempt.ok) {
+          readRes = attempt;
+          break;
+        }
+        if (attempt.code !== 'KEYCHAIN_ITEM_NOT_FOUND') {
+          return attempt;
+        }
+        readRes = attempt;
+      }
+      if (!readRes || !readRes.ok) return readRes || { ok: false, code: 'KEYCHAIN_ITEM_NOT_FOUND' };
 
       const identity = extractEmbeddedIdentity(readRes.secret);
       if (expectedEmail && identity.email && identity.email !== expectedEmail.trim().toLowerCase()) {
@@ -841,7 +884,7 @@ function createMacosKeychainAdapter(options = {}) {
     },
     /**
      * Write a credential payload directly to a plugin Vault slot without touching
-     * the official ("gemini", "antigravity") slot.
+     * the official ("gemini", "antigravity" / "antigravity-unified") slot.
      * @param {{ slotId?: string, secret?: string, label?: string | null }} [opts]
      */
     async writeVaultSlot({ slotId, secret, label = null } = {}) {
@@ -867,21 +910,42 @@ function createMacosKeychainAdapter(options = {}) {
       const readRes = await readSecretInMemory(VAULT_SERVICE, safeSlot);
       if (!readRes.ok) return readRes;
 
-      const writeRes = await writeSecretInMemory(
+      const unifiedRes = await writeSecretInMemory(
+        OFFICIAL_SERVICE,
+        OFFICIAL_UNIFIED_ACCOUNT,
+        readRes.secret,
+        OFFICIAL_UNIFIED_ACCOUNT
+      );
+      if (!unifiedRes.ok) return unifiedRes;
+
+      const legacyRes = await writeSecretInMemory(
         OFFICIAL_SERVICE,
         OFFICIAL_ACCOUNT,
         readRes.secret,
-        'antigravity'
+        OFFICIAL_ACCOUNT
       );
-      if (!writeRes.ok) return writeRes;
+      if (!legacyRes.ok) return legacyRes;
+
       return {
         ok: true,
         slotId: safeSlot,
         identity: extractEmbeddedIdentity(readRes.secret)
       };
     },
-    deleteOfficialSlot() {
-      return deleteSlot(OFFICIAL_SERVICE, OFFICIAL_ACCOUNT);
+    async deleteOfficialSlot() {
+      let deletedAny = false;
+      let lastRes = { ok: true };
+      for (const account of OFFICIAL_ACCOUNTS) {
+        const res = await deleteSlot(OFFICIAL_SERVICE, account);
+        if (res.ok) {
+          deletedAny = true;
+        } else if (res.code !== 'KEYCHAIN_ITEM_NOT_FOUND') {
+          return res;
+        } else {
+          lastRes = res;
+        }
+      }
+      return deletedAny ? { ok: true } : lastRes;
     },
     /**
      * @param {{ slotId?: string }} [opts]
