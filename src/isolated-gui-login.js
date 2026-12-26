@@ -351,7 +351,6 @@ function createIsolatedGuiLoginRunner(options = {}) {
             polling = false;
           }
         }, pollIntervalMs);
-        pollTimer.unref?.();
 
         timeoutTimer = setTimeout(() => {
           if (!settled) {
@@ -366,7 +365,6 @@ function createIsolatedGuiLoginRunner(options = {}) {
             });
           }
         }, timeoutMs);
-        timeoutTimer.unref?.();
 
         child.on('error', (err) => {
           runState.exited = true;
