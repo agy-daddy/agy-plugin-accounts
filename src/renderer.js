@@ -4,6 +4,7 @@ const { ACCOUNTS_STYLES } = require('./styles');
 const {
   extractLocaleFromState,
   normalizeLocale,
+  normalizeDisplayTier,
   t,
   formatErrorCode,
   formatDiagnostic
@@ -162,8 +163,9 @@ function buildUnifiedAccountEntries(vaultState) {
     } else if (normalizeEmailKey(entry.label) === entry.email && typeof acc.label === 'string' && acc.label.trim()) {
       entry.label = acc.label.trim();
     }
-    if (acc.tier && (!entry.tier || pool === 'gui')) {
-      entry.tier = acc.tier;
+    const normTier = normalizeDisplayTier(acc.tier);
+    if (normTier && (!entry.tier || pool === 'gui')) {
+      entry.tier = normTier;
     }
     const ts = Date.parse(acc.lastSwitchedAt || acc.savedAt || '') || 0;
     if (ts > entry.sortTs) entry.sortTs = ts;
@@ -184,7 +186,8 @@ function buildUnifiedAccountEntries(vaultState) {
       if (normalizeEmailKey(e.label) === e.email && typeof gui.activeSession?.name === 'string' && gui.activeSession.name.trim()) {
         e.label = gui.activeSession.name.trim();
       }
-      if (!e.tier && gui.activeSession?.tier) e.tier = gui.activeSession.tier;
+      const guiTier = normalizeDisplayTier(gui.activeSession?.tier);
+      if (!e.tier && guiTier) e.tier = guiTier;
     }
   }
   if (cliActiveEmail) {
@@ -192,7 +195,8 @@ function buildUnifiedAccountEntries(vaultState) {
     if (e) {
       e.isCliActive = true;
       e.isAnyActive = true;
-      if (!e.tier && cli.activeSession?.tier) e.tier = cli.activeSession.tier;
+      const cliTier = normalizeDisplayTier(cli.activeSession?.tier);
+      if (!e.tier && cliTier) e.tier = cliTier;
     }
   }
 
@@ -454,10 +458,13 @@ async function mount(ctx) {
         }
       } else if (method === 'addNewAccount' && res?.ok) {
         const pool = res.pool || reqPayload.pool || 'cli';
-        if (pool === 'gui') {
+        if (res.account?.email) {
+          feedback = { kind: 'ok', key: 'feedback.addedToVault', vars: { email: res.account.email } };
+          void callAccounts('getState', null, { silent: true });
+        } else if (pool === 'gui' && res.relaunched) {
           feedback = { kind: 'ok', key: 'feedback.guiAddStarted' };
         } else {
-          feedback = { kind: 'ok', key: 'feedback.addedToVault', vars: { email: res.account?.email || '' } };
+          feedback = { kind: 'ok', key: 'feedback.addedToVault', vars: { email: '' } };
           void callAccounts('getState', null, { silent: true });
         }
       } else if (method === 'cancelAdd' && res?.ok) {
@@ -552,8 +559,9 @@ async function mount(ctx) {
    * @param {string} locale
    * @param {boolean} actionsDisabled
    * @param {boolean} isAddingCli
+   * @param {boolean} isAddingGui
    */
-  function buildAppOverviewCard(doc, pool, poolState, locale, actionsDisabled, isAddingCli) {
+  function buildAppOverviewCard(doc, pool, poolState, locale, actionsDisabled, isAddingCli, isAddingGui) {
     const card = createEl(doc, 'div', 'agy-acc-app-card', null, { 'data-app-card': pool });
     const isGui = pool === 'gui';
     const activeEmail = poolState?.activeSession?.authenticated && poolState?.activeSession?.email
@@ -618,7 +626,21 @@ async function mount(ctx) {
     });
     acts.appendChild(saveBtn);
 
-    if (!isGui && isAddingCli) {
+    if (isGui && isAddingGui) {
+      const cancelBtn = createEl(
+        doc,
+        'button',
+        'agy-acc-btn agy-acc-btn--compact agy-acc-btn--danger',
+        t(locale, 'action.cancelAdd'),
+        { 'data-action': 'cancel-add-gui' }
+      );
+      cancelBtn.type = 'button';
+      cancelBtn.disabled = pendingAction === 'cancelAdd';
+      cancelBtn.addEventListener('click', () => {
+        void callAccounts('cancelAdd', { pool: 'gui' });
+      });
+      acts.appendChild(cancelBtn);
+    } else if (!isGui && isAddingCli) {
       const cancelBtn = createEl(
         doc,
         'button',
@@ -629,7 +651,7 @@ async function mount(ctx) {
       cancelBtn.type = 'button';
       cancelBtn.disabled = pendingAction === 'cancelAdd';
       cancelBtn.addEventListener('click', () => {
-        void callAccounts('cancelAdd', {});
+        void callAccounts('cancelAdd', { pool: 'cli' });
       });
       acts.appendChild(cancelBtn);
     } else {
@@ -641,17 +663,12 @@ async function mount(ctx) {
         { 'data-action': `add-${pool}` }
       );
       addBtn.type = 'button';
-      addBtn.disabled = actionsDisabled || isDbMissing;
+      addBtn.disabled = actionsDisabled;
       addBtn.addEventListener('click', () => {
         confirmingSwitch = null;
         confirmingDelete = null;
-        if (isGui) {
-          confirmingGuiAdd = !confirmingGuiAdd;
-          renderBody();
-        } else {
-          confirmingGuiAdd = false;
-          void callAccounts('addNewAccount', { pool: 'cli' });
-        }
+        confirmingGuiAdd = false;
+        void callAccounts('addNewAccount', { pool });
       });
       acts.appendChild(addBtn);
     }
@@ -771,8 +788,9 @@ async function mount(ctx) {
     const sessionDiag = cli.sessionDiagnostic || vaultState?.sessionDiagnostic || null;
     const isSsh = Boolean(vaultState?.isRemoteSsh);
     const isSupported = vaultState?.supported !== false;
-    const isBusy = Boolean(pendingAction) || Boolean(vaultState?.addingAccount);
-    const isAddingCli = pendingAction === 'addNewAccount' || Boolean(vaultState?.addingAccount);
+    const isAddingCli = Boolean(vaultState?.addingAccount);
+    const isAddingGui = Boolean(vaultState?.addingGuiAccount);
+    const isBusy = Boolean(pendingAction) || isAddingCli || isAddingGui;
     const actionsDisabled = isSsh || !isSupported || isBusy;
     const isGuiDbMissing = gui.dbExists === false;
 
@@ -832,9 +850,10 @@ async function mount(ctx) {
     }
 
     // 5. CLI isolated login in progress banner
-    if (isAddingCli) {
+    if (isAddingCli || isAddingGui) {
+      const activePool = isAddingGui ? 'gui' : 'cli';
       const box = createEl(doc, 'div', 'agy-acc-confirm');
-      box.appendChild(createEl(doc, 'div', null, t(locale, 'addNew.inProgress')));
+      box.appendChild(createEl(doc, 'div', null, t(locale, isAddingGui ? 'addGui.inProgress' : 'addNew.inProgress')));
       const row = createEl(doc, 'div', 'agy-acc-actions');
       const cancelAddBtn = createEl(
         doc,
@@ -846,7 +865,7 @@ async function mount(ctx) {
       cancelAddBtn.type = 'button';
       cancelAddBtn.disabled = pendingAction === 'cancelAdd';
       cancelAddBtn.addEventListener('click', () => {
-        void callAccounts('cancelAdd', {});
+        void callAccounts('cancelAdd', { pool: activePool });
       });
       row.appendChild(cancelAddBtn);
       box.appendChild(row);
@@ -903,8 +922,8 @@ async function mount(ctx) {
     overviewSection.appendChild(overviewHead);
 
     const appsGrid = createEl(doc, 'div', 'agy-acc-apps-grid');
-    appsGrid.appendChild(buildAppOverviewCard(doc, 'gui', gui, locale, actionsDisabled, isAddingCli));
-    appsGrid.appendChild(buildAppOverviewCard(doc, 'cli', cli, locale, actionsDisabled, isAddingCli));
+    appsGrid.appendChild(buildAppOverviewCard(doc, 'gui', gui, locale, actionsDisabled, isAddingCli, isAddingGui));
+    appsGrid.appendChild(buildAppOverviewCard(doc, 'cli', cli, locale, actionsDisabled, isAddingCli, isAddingGui));
     overviewSection.appendChild(appsGrid);
     root.appendChild(overviewSection);
 
@@ -954,8 +973,9 @@ async function mount(ctx) {
         const titleGroup = createEl(doc, 'div', 'agy-acc-title-group');
         const titleLine = createEl(doc, 'div', 'agy-acc-title-line');
         titleLine.appendChild(createEl(doc, 'span', 'agy-acc-title', entry.label || entry.email));
-        if (entry.tier) {
-          titleLine.appendChild(createEl(doc, 'span', 'agy-acc-pill', entry.tier));
+        const displayTier = normalizeDisplayTier(entry.tier);
+        if (displayTier) {
+          titleLine.appendChild(createEl(doc, 'span', 'agy-acc-pill', displayTier));
         }
         titleGroup.appendChild(titleLine);
         if (entry.label && normalizeEmailKey(entry.label) !== entry.email) {

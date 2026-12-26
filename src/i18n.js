@@ -139,6 +139,67 @@ function formatDiagnostic(locale, diag) {
   return String(diag.message || cleanCode || '');
 }
 
+const IGNORED_TIER_VALUES = new Set([
+  'STANDARD',
+  'STANDARD-TIER',
+  'STANDARD_TIER',
+  'UNSPECIFIED',
+  'UNKNOWN',
+  'NONE',
+  'NULL',
+  'N/A'
+]);
+
+const KNOWN_TIER_LABELS = Object.freeze({
+  TEAMS_TIER_ULTRA: 'Ultra',
+  USER_TIER_ULTRA: 'Ultra',
+  PLAN_TIER_ULTRA: 'Ultra',
+  'G1-ULTRA-TIER': 'Ultra',
+  'ULTRA-TIER': 'Ultra',
+  TEAMS_TIER_PRO: 'Pro',
+  USER_TIER_PRO: 'Pro',
+  PLAN_TIER_PRO: 'Pro',
+  'G1-PRO-TIER': 'Pro',
+  'PRO-TIER': 'Pro',
+  TEAMS_TIER_TEAMS: 'Teams',
+  TEAMS_TIER_TEAM: 'Teams',
+  USER_TIER_TEAMS: 'Teams',
+  TEAMS_TIER_ENTERPRISE: 'Enterprise',
+  USER_TIER_ENTERPRISE: 'Enterprise',
+  'ENTERPRISE-TIER': 'Enterprise',
+  TEAMS_TIER_FREE: 'Free',
+  USER_TIER_FREE: 'Free',
+  'FREE-TIER': 'Free'
+});
+
+/**
+ * Normalize a raw subscription tier / internal enum into a displayable label.
+ * Filters placeholder and unspecified values (returns null).
+ * @param {unknown} raw
+ * @returns {string | null}
+ */
+function normalizeDisplayTier(raw) {
+  if (typeof raw !== 'string') return null;
+  const clean = raw.trim();
+  if (!clean) return null;
+  const upper = clean.toUpperCase();
+  if (IGNORED_TIER_VALUES.has(upper) || /(?:^|_)UNSPECIFIED$/.test(upper)) {
+    return null;
+  }
+  if (Object.prototype.hasOwnProperty.call(KNOWN_TIER_LABELS, upper)) {
+    return KNOWN_TIER_LABELS[upper];
+  }
+  const enumMatch = upper.match(/^(?:TEAMS|USER|PLAN)_TIER_([A-Z0-9_]+)$/);
+  if (enumMatch) {
+    return enumMatch[1]
+      .split('_')
+      .filter(Boolean)
+      .map((part) => part.charAt(0).toUpperCase() + part.slice(1).toLowerCase())
+      .join(' ');
+  }
+  return clean;
+}
+
 module.exports = {
   LOCALE_ZH_CN,
   LOCALE_EN,
@@ -148,5 +209,6 @@ module.exports = {
   t,
   hasTranslationKey,
   formatErrorCode,
-  formatDiagnostic
+  formatDiagnostic,
+  normalizeDisplayTier
 };

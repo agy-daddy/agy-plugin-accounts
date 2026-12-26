@@ -147,15 +147,25 @@ function buildTrayMenuDef(state, handlers = {}, options = {}) {
         void Promise.resolve(onSaveCurrent({ pool: 'gui' })).catch(() => {});
       }
     },
-    {
-      id: 'gui-add',
-      type: 'normal',
-      order: 1200,
-      label: t(locale, 'tray.addGui'),
-      onClick: () => {
-        void Promise.resolve(onAddNewAccount({ pool: 'gui' })).catch(() => {});
-      }
-    },
+    state?.addingGuiAccount
+      ? {
+          id: 'gui-cancel-add',
+          type: 'normal',
+          order: 1200,
+          label: t(locale, 'tray.cancelGuiAdd'),
+          onClick: () => {
+            void Promise.resolve(onCancelAddAccount({ pool: 'gui' })).catch(() => {});
+          }
+        }
+      : {
+          id: 'gui-add',
+          type: 'normal',
+          order: 1200,
+          label: t(locale, 'tray.addGui'),
+          onClick: () => {
+            void Promise.resolve(onAddNewAccount({ pool: 'gui' })).catch(() => {});
+          }
+        },
     {
       id: 'gui-delete-menu',
       type: 'submenu',

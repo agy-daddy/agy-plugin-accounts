@@ -348,7 +348,7 @@ async function runColdSwitch(job, deps = {}) {
         snapshot = null;
       }
     }
-    const writeRes = readRes.ok && snapshot
+    let writeRes = readRes.ok && snapshot
       ? writeGuiSnapshot(snapshot, {
           dbPath,
           homeDir: job.homeDir,
@@ -363,6 +363,17 @@ async function runColdSwitch(job, deps = {}) {
           code: readRes.ok ? 'INVALID_GUI_SNAPSHOT' : (readRes.code || 'KEYCHAIN_ITEM_NOT_FOUND'),
           error: readRes.ok ? 'Invalid GUI snapshot JSON in keychain' : (readRes.error || 'Failed to read GUI snapshot')
         };
+    if (
+      writeRes.ok &&
+      typeof snapshot?.keychainUnifiedSecret === 'string' &&
+      snapshot.keychainUnifiedSecret.trim() &&
+      typeof keychain.writeOfficialUnifiedSlot === 'function'
+    ) {
+      const kcWriteRes = await keychain.writeOfficialUnifiedSlot({ secret: snapshot.keychainUnifiedSecret });
+      if (!kcWriteRes.ok) {
+        writeRes = kcWriteRes;
+      }
+    }
     steps.push({ step: 'swap-gui-db', ok: writeRes.ok });
     if (!writeRes.ok) {
       if (job.fromSlotId) {
