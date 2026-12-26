@@ -438,3 +438,101 @@ test('probeOfficialSlot distinguishes KEYCHAIN_NO_DEFAULT from missing credentia
   assert.equal(probeMissing.exists, false);
   assert.equal(probeMissing.code, undefined);
 });
+
+test('writeGuiVaultSlot short-circuits on missing default keychain, skips identical chunk rewrites, and serializes concurrent writes', async () => {
+  // 1. Short-circuit before add-generic-password when default-keychain is missing
+  let addCalls = 0;
+  const spawnNoDefault = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {};
+    let input = '';
+    child.stdin.on('data', (c) => { input += String(c); });
+    child.stdin.on('end', () => {
+      if (input.startsWith('add-generic-password')) addCalls += 1;
+      child.stdout.end();
+      child.stderr.end('security: SecKeychainCopyDefault: A default keychain could not be found.\n');
+      child.emit('close', 1);
+    });
+    return child;
+  };
+  const kcNoDef = createKeychainAdapter({ platform: 'darwin', spawn: spawnNoDefault });
+  const noDefRes = await kcNoDef.writeGuiVaultSlot({ slotId: 'slot_nodef', secret: 'abc', label: 'N' });
+  assert.equal(noDefRes.ok, false);
+  assert.equal(noDefRes.code, 'KEYCHAIN_NO_DEFAULT');
+  assert.equal(addCalls, 0);
+
+  // 2. Skip identical large chunked rewrite when sha256 matches and chunks exist
+  const store = new Map();
+  const mock = createMockSecuritySpawn(store, { maxLineLength: 4096 });
+  const kc = createKeychainAdapter({ platform: 'darwin', spawn: mock.spawn });
+  let seed = 42;
+  const randHex = (len) => {
+    let out = '';
+    for (let i = 0; i < len; i += 1) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      out += ((seed >>> 24) & 0xf).toString(16);
+    }
+    return out;
+  };
+  const largePayload = JSON.stringify({ version: 2, blob: randHex(8000) });
+  const firstWrite = await kc.writeGuiVaultSlot({ slotId: 'slot_skip', secret: largePayload, label: 'S' });
+  assert.equal(firstWrite.ok, true);
+  const writesAfterFirst = mock.invocations.filter((i) => i.input.startsWith('add-generic-password')).length;
+  assert.ok(writesAfterFirst >= 2);
+
+  const secondWrite = await kc.writeGuiVaultSlot({ slotId: 'slot_skip', secret: largePayload, label: 'S' });
+  assert.equal(secondWrite.ok, true);
+  assert.equal(secondWrite.skipped, true);
+  const writesAfterSecond = mock.invocations.filter((i) => i.input.startsWith('add-generic-password')).length;
+  assert.equal(writesAfterSecond, writesAfterFirst);
+
+  // 3. Concurrent writes execute strictly sequentially without overlap
+  let activeWrites = 0;
+  let maxConcurrentWrites = 0;
+  const baseMock = createMockSecuritySpawn(new Map());
+  const trackingSpawn = (bin, args) => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {};
+    let input = '';
+    child.stdin.on('data', (c) => { input += String(c); });
+    child.stdin.on('end', () => {
+      const isAdd = input.startsWith('add-generic-password');
+      if (isAdd) {
+        activeWrites += 1;
+        if (activeWrites > maxConcurrentWrites) maxConcurrentWrites = activeWrites;
+      }
+      setTimeout(() => {
+        if (isAdd) activeWrites -= 1;
+        if (input.startsWith('default-keychain')) {
+          child.stdout.end('    "/Users/test/Library/Keychains/login.keychain-db"\n');
+          child.stderr.end();
+          child.emit('close', 0);
+        } else if (input.startsWith('find-generic-password')) {
+          child.stdout.end();
+          child.stderr.end('could not be found');
+          child.emit('close', 44);
+        } else {
+          child.stdout.end();
+          child.stderr.end();
+          child.emit('close', 0);
+        }
+      }, isAdd ? 10 : 1);
+    });
+    return child;
+  };
+  void baseMock;
+  const kcSerial = createKeychainAdapter({ platform: 'darwin', spawn: trackingSpawn });
+  const results = await Promise.all([
+    kcSerial.writeGuiVaultSlot({ slotId: 'slot_s1', secret: 'val_1', label: '1' }),
+    kcSerial.writeGuiVaultSlot({ slotId: 'slot_s2', secret: 'val_2', label: '2' }),
+    kcSerial.writeGuiVaultSlot({ slotId: 'slot_s3', secret: 'val_3', label: '3' })
+  ]);
+  assert.ok(results.every((r) => r.ok));
+  assert.equal(maxConcurrentWrites, 1);
+});
