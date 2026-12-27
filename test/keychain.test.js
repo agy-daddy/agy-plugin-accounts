@@ -13,7 +13,8 @@ const {
   isPrintableAscii,
   decodeSecurityPasswordOutput,
   classifySecurityFailure,
-  parseChunkManifest
+  parseChunkManifest,
+  parseDumpKeychainSlots
 } = require('../src/keychain/macos');
 
 function createMockSecuritySpawn(store = new Map(), { maxLineLength = Infinity } = {}) {
@@ -617,4 +618,25 @@ test('unlockKeychain short-circuits with KEYCHAIN_NO_DEFAULT without invoking sw
     false,
     'Must not invoke swift or osascript when default keychain is missing'
   );
+});
+
+test('parseDumpKeychainSlots indexes only managed official and vault services', () => {
+  const sample = [
+    'keychain: "/Users/test/Library/Keychains/login.keychain-db"',
+    'attributes:',
+    '    "acct"<blob>="antigravity-unified"',
+    '    "svce"<blob>="gemini"',
+    'keychain: "/Users/test/Library/Keychains/login.keychain-db"',
+    'attributes:',
+    '    "acct"<blob>="slot_a"',
+    '    "svce"<blob>="agy-daddy-accounts"',
+    'keychain: "/Users/test/Library/Keychains/login.keychain-db"',
+    'attributes:',
+    '    "acct"<blob>="other"',
+    '    "svce"<blob>="com.apple.something"'
+  ].join('\n');
+  const set = parseDumpKeychainSlots(sample);
+  assert.equal(set.has('gemini\0antigravity-unified'), true);
+  assert.equal(set.has('agy-daddy-accounts\0slot_a'), true);
+  assert.equal(set.size, 2);
 });
