@@ -516,3 +516,50 @@ test('Antigravity 2.x Jetski GUI credentials take priority over legacy state.vsc
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('dual-pool different accounts: CLI getState & saveCurrentAccount use CLI keychain identity instead of GUI GetUserStatus RPC', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-dual-diff-acc-'));
+  try {
+    const geminiDir = path.join(tmpDir, '.gemini');
+    fs.mkdirSync(geminiDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(geminiDir, 'jetski-standalone-oauth-token-unified'),
+      JSON.stringify({ token: { access_token: 'GUI_AT', refresh_token: 'GUI_RT' }, unified: true, id_token_email: 'gui-owner@example.com' })
+    );
+
+    const storage = createMemoryStorage(tmpDir);
+    const kc = createDualPoolMockKeychain({
+      'gemini/antigravity': JSON.stringify({ email: 'cli-worker@example.com', refresh_token: 'CLI_RT' })
+    });
+
+    let sessionCalls = 0;
+    const switcher = createAccountSwitcher({
+      storage,
+      keychain: kc,
+      homeDir: tmpDir,
+      listProcesses: () => [],
+      getSettings: () => ({ requireCliCheck: true, verifyIdentityBeforeBackup: true }),
+      // Host GetUserStatus RPC belongs to the running Antigravity GUI (gui-owner@example.com)
+      getSessionInfo: async () => {
+        sessionCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return { email: 'gui-owner@example.com', tier: 'Google AI Ultra', isRemoteSsh: false, rpcOk: true };
+      }
+    });
+
+    // Concurrent getState() calls share single-flight promise
+    const [state, state2] = await Promise.all([switcher.getState(), switcher.getState()]);
+    assert.equal(sessionCalls, 1, 'Concurrent getState() calls must coalesce into single flight');
+    assert.equal(state.gui.activeSession.email, 'gui-owner@example.com');
+    assert.equal(state.gui.activeSession.tier, 'Google AI Ultra');
+    assert.equal(state.cli.activeSession.email, 'cli-worker@example.com', 'CLI must display real CLI keychain email, not GUI RPC email');
+    assert.equal(state2.cli.activeSession.email, 'cli-worker@example.com');
+
+    const saveCli = await switcher.saveCurrentAccount({ pool: 'cli' });
+    assert.equal(saveCli.ok, true, 'Saving CLI account in dual-pool different-account state must not fail with IDENTITY_MISMATCH');
+    assert.equal(saveCli.account.email, 'cli-worker@example.com');
+    assert.ok(kc._map.has(`cli/${saveCli.account.slotId}`));
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

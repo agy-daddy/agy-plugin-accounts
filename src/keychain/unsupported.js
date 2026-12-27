@@ -1,60 +1,31 @@
 'use strict';
 
-function createUnsupportedKeychainAdapter(platform) {
-  const providerName =
-    platform === 'win32'
-      ? 'Windows Credential Manager'
-      : platform === 'linux'
-        ? 'Linux Secret Service (libsecret)'
-        : `Platform (${platform})`;
+const FAIL_METHODS = [
+  'probeOfficialIdentity', 'backupOfficialToVault', 'writeVaultSlot',
+  'restoreVaultToOfficial', 'deleteOfficialSlot', 'deleteVaultSlot',
+  'writeGuiVaultSlot', 'readGuiVaultSlot', 'deleteGuiVaultSlot', 'unlockKeychain'
+];
 
-  const fail = () => ({
+function createUnsupportedKeychainAdapter(platform) {
+  const providerName = platform === 'win32'
+    ? 'Windows Credential Manager'
+    : platform === 'linux' ? 'Linux Secret Service (libsecret)' : `Platform (${platform})`;
+  const fail = async () => ({
     ok: false,
     code: 'KEYCHAIN_UNSUPPORTED_PLATFORM',
     platform,
     error: `${providerName} is not supported yet; refusing to fall back to plaintext storage.`
   });
+  const probeMiss = async () => ({ exists: false, supported: false, platform });
 
-  return {
+  /** @type {any} */
+  const adapter = {
     platform,
     supported: false,
     providerName,
-    async probeOfficialSlot() {
-      return { exists: false, supported: false, platform };
-    },
-    async probeVaultSlot() {
-      return { exists: false, supported: false, platform };
-    },
-    async probeOfficialIdentity() {
-      return fail();
-    },
-    async backupOfficialToVault() {
-      return fail();
-    },
-    async writeVaultSlot() {
-      return fail();
-    },
-    async restoreVaultToOfficial() {
-      return fail();
-    },
-    async deleteOfficialSlot() {
-      return fail();
-    },
-    async deleteVaultSlot() {
-      return fail();
-    },
-    async probeGuiVaultSlot() {
-      return { exists: false, supported: false, platform };
-    },
-    async writeGuiVaultSlot() {
-      return fail();
-    },
-    async readGuiVaultSlot() {
-      return fail();
-    },
-    async deleteGuiVaultSlot() {
-      return fail();
-    },
+    probeOfficialSlot: probeMiss,
+    probeVaultSlot: probeMiss,
+    probeGuiVaultSlot: probeMiss,
     async probeUnlockCapabilities() {
       return {
         platform,
@@ -65,13 +36,10 @@ function createUnsupportedKeychainAdapter(platform) {
         interactiveAvailable: false,
         biometricDirectKeychainUnlock: false
       };
-    },
-    async unlockKeychain() {
-      return fail();
     }
   };
+  for (const m of FAIL_METHODS) adapter[m] = fail;
+  return adapter;
 }
 
-module.exports = {
-  createUnsupportedKeychainAdapter
-};
+module.exports = { createUnsupportedKeychainAdapter };
