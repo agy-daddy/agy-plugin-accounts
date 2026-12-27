@@ -364,6 +364,14 @@ function createMacosKeychainAdapter(options = {}) {
     }
 
     const caps = await probeUnlockCapabilities();
+    if (!caps.defaultKeychainPath && !(await hasDefaultKeychain())) {
+      return {
+        ok: false,
+        code: 'KEYCHAIN_NO_DEFAULT',
+        method: 'none',
+        error: 'No default system keychain was found.'
+      };
+    }
     if (!caps.interactiveAvailable) {
       return {
         ok: false,

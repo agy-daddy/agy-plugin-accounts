@@ -11,6 +11,7 @@ const { createAccountSwitcher } = require('../src/account-switcher');
 const {
   resolveAgyBinary,
   buildIsolatedEnv,
+  prepareIsolatedKeychain,
   createIsolatedAgyLoginRunner
 } = require('../src/isolated-agy-login');
 const { createIsolatedGuiLoginRunner } = require('../src/isolated-gui-login');
@@ -224,6 +225,7 @@ test('isolated-agy-login lifecycle: env isolation, missing CLI, concurrency, can
     assert.equal(isolatedEnv.XDG_CONFIG_HOME, '/tmp/iso-xyz/.config');
     assert.equal(isolatedEnv.XDG_DATA_HOME, '/tmp/iso-xyz/.local/share');
     assert.equal(isolatedEnv.XDG_CACHE_HOME, '/tmp/iso-xyz/.cache');
+    assert.equal(isolatedEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1');
     assert.equal(isolatedEnv.HTTPS_PROXY, 'http://127.0.0.1:7890');
 
     // 3. Success from isolated cliFileTokenStorage + cleanup
@@ -615,6 +617,8 @@ test('createIsolatedGuiLoginRunner launches isolated window, captures Jetski 2.x
         assert.equal(bin, '/Applications/Antigravity.app/Contents/MacOS/Antigravity');
         assert.ok(args.some((a) => a.startsWith('--user-data-dir=')));
         assert.ok(args.includes('--no-first-run'));
+        assert.ok(args.includes('--use-mock-keychain'));
+        assert.equal(opts.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1');
         assert.equal(opts.detached, true);
         createdHomes.push(opts.env.HOME);
 
@@ -917,13 +921,22 @@ test('getState and saveCurrentAccount sync real tier from GetUserStatus when ema
   }
 });
 
-test('createIsolatedAgyLoginRunner pre-creates isolated macOS keychain and extracts antigravity-unified', async () => {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-iso-kc-precreate-'));
+test('isolated CLI and GUI login use file token storage without ever mutating macOS user keychain preferences', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-iso-file-storage-'));
   try {
+    // prepareIsolatedKeychain must be a safe no-op that never runs security list-keychains/default-keychain
+    const prepRes = await prepareIsolatedKeychain(tmpRoot, { platform: 'darwin' });
+    assert.deepEqual(prepRes, { ok: true, skipped: true, strategy: 'file-token-storage' });
+
     const securityCalls = [];
     const createdHomes = [];
-    const payload = makeFakeTokenPayload('unified-user@example.com', 'UNIFIED_REFRESH_TOKEN');
-    const encoded = `go-keyring-base64:${Buffer.from(payload, 'utf8').toString('base64')}`;
+    const payload = JSON.stringify({
+      token: { access_token: 'MOCK_AT_UNI', refresh_token: 'UNIFIED_REFRESH_TOKEN' },
+      auth_method: 'oauth',
+      unified: true,
+      id_token_email: 'unified-user@example.com'
+    });
+    const expectedEncoded = `go-keyring-base64:${Buffer.from(payload, 'utf8').toString('base64')}`;
 
     const runner = createIsolatedAgyLoginRunner({
       agyBin: '/mock/bin/agy',
@@ -935,12 +948,18 @@ test('createIsolatedAgyLoginRunner pre-creates isolated macOS keychain and extra
       spawn(bin, args, opts) {
         assert.equal(bin, '/mock/bin/agy');
         assert.deepEqual(args, ['login']);
+        assert.equal(opts.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1');
         createdHomes.push(opts.env.HOME);
         const child = new EventEmitter();
         child.stdout = new EventEmitter();
         child.stderr = new EventEmitter();
         child.kill = () => {};
-        setTimeout(() => child.emit('close', 0), 5);
+        setTimeout(() => {
+          const cliDir = path.join(opts.env.HOME, '.gemini', 'antigravity-cli');
+          fs.mkdirSync(cliDir, { recursive: true });
+          fs.writeFileSync(path.join(cliDir, 'antigravity-oauth-token-unified'), payload, 'utf8');
+          child.emit('close', 0);
+        }, 5);
         return child;
       },
       securitySpawn(bin, args, opts) {
@@ -954,12 +973,6 @@ test('createIsolatedAgyLoginRunner pre-creates isolated macOS keychain and extra
         child.stdin.on('data', (c) => { input += String(c); });
         child.stdin.on('end', () => {
           securityCalls.push({ bin, args, envHome: opts?.env?.HOME, input });
-          if (input.includes('find-generic-password') && input.includes('antigravity-unified')) {
-            child.stdout.end(`${encoded}\n`);
-            child.stderr.end();
-            child.emit('close', 0);
-            return;
-          }
           child.stdout.end();
           child.stderr.end();
           child.emit('close', 0);
@@ -971,14 +984,69 @@ test('createIsolatedAgyLoginRunner pre-creates isolated macOS keychain and extra
     const res = await runner.run();
     assert.equal(res.ok, true);
     assert.equal(res.identity.email, 'unified-user@example.com');
-    assert.equal(res.secret, encoded);
-    assert.ok(securityCalls.length >= 2);
-    assert.ok(securityCalls[0].input.includes('create-keychain -p '));
-    assert.ok(securityCalls[0].input.includes('set-keychain-settings '));
-    assert.ok(securityCalls[0].input.includes('list-keychains -d user -s '));
-    assert.ok(securityCalls[0].input.includes('default-keychain -d user -s '));
-    assert.equal(securityCalls[0].envHome, createdHomes[0]);
+    assert.equal(res.secret, expectedEncoded);
+    assert.equal(securityCalls.length, 0, 'File token storage must not invoke /usr/bin/security at all');
     assert.equal(fs.existsSync(createdHomes[0]), false, 'isolatedHome must be cleaned up');
+
+    // GUI isolated runner also passes --use-mock-keychain + AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 and never mutates keychains
+    const guiSecurityCalls = [];
+    const guiRunner = createIsolatedGuiLoginRunner({
+      appPath: '/Applications/Antigravity.app',
+      securityBin: '/mock/bin/security',
+      skipBinaryCheck: true,
+      tmpDir: tmpRoot,
+      pollIntervalMs: 15,
+      stabilityMs: 25,
+      platform: 'darwin',
+      baseEnv: { PATH: '/usr/bin' },
+      spawn(_bin, args, opts) {
+        assert.ok(args.includes('--use-mock-keychain'));
+        assert.equal(opts.env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1');
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.killed = false;
+        child.kill = () => {
+          child.killed = true;
+          setImmediate(() => child.emit('close', 0));
+        };
+        setTimeout(() => {
+          const cliDir = path.join(opts.env.HOME, '.gemini', 'antigravity-cli');
+          const appSupportDir = path.join(opts.env.HOME, 'Library', 'Application Support', 'Antigravity');
+          fs.mkdirSync(cliDir, { recursive: true });
+          fs.mkdirSync(appSupportDir, { recursive: true });
+          fs.writeFileSync(path.join(cliDir, 'antigravity-oauth-token-unified'), payload, 'utf8');
+          fs.writeFileSync(path.join(appSupportDir, 'credential-user-scope'), 'scope_file_mode_123');
+        }, 15);
+        return child;
+      },
+      securitySpawn(bin, args) {
+        const child = new EventEmitter();
+        const { PassThrough } = require('node:stream');
+        child.stdin = new PassThrough();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.kill = () => {};
+        let input = '';
+        child.stdin.on('data', (c) => { input += String(c); });
+        child.stdin.on('end', () => {
+          guiSecurityCalls.push({ bin, args, input });
+          child.stdout.end();
+          child.stderr.end();
+          child.emit('close', 0);
+        });
+        return child;
+      }
+    });
+
+    const guiRes = await guiRunner.run();
+    assert.equal(guiRes.ok, true);
+    assert.equal(guiRes.identity.email, 'unified-user@example.com');
+    assert.equal(guiRes.snapshot.keychainUnifiedSecret, expectedEncoded);
+    assert.equal(guiRes.snapshot.files.credentialUserScope, 'scope_file_mode_123');
+    for (const call of guiSecurityCalls) {
+      assert.equal(/create-keychain|list-keychains|default-keychain/.test(call.input), false);
+    }
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

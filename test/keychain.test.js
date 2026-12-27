@@ -582,3 +582,39 @@ test('macOS keychain adapter prefers antigravity-unified, falls back to antigrav
   assert.equal(store.has('gemini\0antigravity-unified'), false);
   assert.equal(store.has('gemini\0antigravity'), false);
 });
+
+test('unlockKeychain short-circuits with KEYCHAIN_NO_DEFAULT without invoking swift or osascript', async () => {
+  const spawnSyncCalls = [];
+  const spawnNoDefault = () => {
+    const child = new EventEmitter();
+    child.stdin = new PassThrough();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {};
+    child.stdin.on('data', () => {});
+    child.stdin.on('end', () => {
+      child.stdout.end();
+      child.stderr.end('security: SecKeychainCopyDefault: A default keychain could not be found.\n');
+      child.emit('close', 1);
+    });
+    return child;
+  };
+  const kc = createKeychainAdapter({
+    platform: 'darwin',
+    env: { PATH: '/usr/bin:/bin' },
+    fs: { existsSync: () => true },
+    spawn: spawnNoDefault,
+    spawnSync: (bin, args) => {
+      spawnSyncCalls.push({ bin, args });
+      return { status: 0, stdout: 'Effective biometrics for unlock: 1\n' };
+    }
+  });
+  const res = await kc.unlockKeychain();
+  assert.equal(res.ok, false);
+  assert.equal(res.code, 'KEYCHAIN_NO_DEFAULT');
+  assert.equal(
+    spawnSyncCalls.some((c) => /swift|osascript/.test(c.bin)),
+    false,
+    'Must not invoke swift or osascript when default keychain is missing'
+  );
+});
