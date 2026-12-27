@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
-const { buildIsolatedEnv, prepareIsolatedKeychain, extractIsolatedCredential } = require('./isolated-agy-login');
+const { buildIsolatedEnv, extractIsolatedCredential } = require('./isolated-agy-login');
 const { readGuiSnapshot, getDefaultStateDbPath, getJetskiGuiAuthPaths } = require('./gui-state-store');
 
 const DEFAULT_GUI_LOGIN_TIMEOUT_MS = 180_000;
@@ -155,10 +155,8 @@ function createIsolatedGuiLoginRunner(options = {}) {
     }
 
     let kcRes = null;
-    const shouldCheckKeychain =
-      (!isMockSpawn || options.securitySpawn || options.securityBin) &&
-      (!diskSnap || !diskSnap.snapshot.files?.jetskiUnified);
-    if (shouldCheckKeychain) {
+    const shouldCheckIsolatedFallback = !diskSnap || !diskSnap.snapshot.files?.jetskiUnified;
+    if (shouldCheckIsolatedFallback) {
       try {
         const res = await extractIsolatedCredential(isolatedHome, {
           fs: fsMod,
@@ -172,10 +170,20 @@ function createIsolatedGuiLoginRunner(options = {}) {
     }
 
     if (diskSnap) {
+      let unifiedSecret = null;
+      if (kcRes?.secret) {
+        const decoded = decodeKeyringJsonBody(kcRes.secret);
+        try {
+          const parsed = decoded ? JSON.parse(decoded) : null;
+          if (parsed?.unified === true) {
+            unifiedSecret = kcRes.secret;
+          }
+        } catch {}
+      }
       return {
         ok: true,
         identity: diskSnap.identity,
-        snapshot: kcRes ? { ...diskSnap.snapshot, keychainUnifiedSecret: kcRes.secret } : diskSnap.snapshot
+        snapshot: unifiedSecret ? { ...diskSnap.snapshot, keychainUnifiedSecret: unifiedSecret } : diskSnap.snapshot
       };
     }
 
@@ -257,8 +265,6 @@ function createIsolatedGuiLoginRunner(options = {}) {
         mode: 0o700
       });
 
-      await prepareIsolatedKeychain(isolatedHome, options);
-
       const env = buildIsolatedEnv(isolatedHome, options.baseEnv || process.env);
       const timeoutMs = runOpts.timeoutMs || defaultTimeoutMs;
 
@@ -293,7 +299,7 @@ function createIsolatedGuiLoginRunner(options = {}) {
         try {
           child = spawnFn(
             binRes.path,
-            [`--user-data-dir=${userDataDir}`, '--no-first-run'],
+            [`--user-data-dir=${userDataDir}`, '--no-first-run', '--use-mock-keychain'],
             {
               env,
               detached: true,

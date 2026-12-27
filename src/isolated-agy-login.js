@@ -4,14 +4,20 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
-const crypto = require('node:crypto');
 const {
   extractEmbeddedIdentity,
   decodeSecurityPasswordOutput,
-  formatInteractiveArg,
   runSecurityInteractive
 } = require('./keychain/macos');
 const { OFFICIAL_SERVICE, OFFICIAL_ACCOUNTS } = require('./keychain/constants');
+
+const KNOWN_ISOLATED_TOKEN_FILES = Object.freeze([
+  path.join('.gemini', 'antigravity-cli', 'antigravity-oauth-token-unified'),
+  path.join('.gemini', 'jetski-standalone-oauth-token-unified'),
+  path.join('.gemini', 'antigravity', 'antigravity-oauth-token-unified'),
+  path.join('.gemini', 'antigravity-cli', 'antigravity-oauth-token'),
+  path.join('.gemini', 'antigravity', 'antigravity-oauth-token')
+]);
 
 const DEFAULT_LOGIN_TIMEOUT_MS = 120_000;
 const KILL_GRACE_MS = 1500;
@@ -110,6 +116,9 @@ function buildIsolatedEnv(isolatedHome, baseEnv = process.env) {
   env.XDG_CONFIG_HOME = path.join(isolatedHome, '.config');
   env.XDG_DATA_HOME = path.join(isolatedHome, '.local', 'share');
   env.XDG_CACHE_HOME = path.join(isolatedHome, '.cache');
+  // Force agy CLI and Antigravity language_server to store OAuth tokens in files
+  // under isolatedHome instead of touching the host user's macOS Keychain.
+  env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = '1';
   return env;
 }
 
@@ -174,60 +183,19 @@ function collectJsonFiles(fsMod, dirPath, depth = 0, out = []) {
 }
 
 /**
- * Pre-create a throwaway macOS keychain inside `isolatedHome` so `agy login`
- * can store `antigravity-unified` silently without triggering the system
- * "no default keychain found" dialog or touching the user's real keychain.
+ * Previously attempted to create a throwaway macOS keychain and run
+ * `security list-keychains -d user -s` / `default-keychain -d user -s` with
+ * `HOME=isolatedHome`. On macOS, Security.framework writes user keychain
+ * preferences via cfprefsd using the real UID home directory (ignoring HOME),
+ * which overwrote the host user's `~/Library/Preferences/com.apple.security.plist`
+ * and broke the system default keychain once `isolatedHome` was deleted.
+ *
+ * Isolation now relies exclusively on `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1`
+ * (and Chromium `--use-mock-keychain` for GUI). Keep this export as a safe no-op
+ * so callers can never mutate host macOS keychain preferences.
  */
-async function prepareIsolatedKeychain(isolatedHome, options = {}) {
-  const platform = options.platform || process.platform;
-  if (platform !== 'darwin') {
-    return { ok: false, skipped: true };
-  }
-  if (options.skipIsolatedKeychain === true) {
-    return { ok: false, skipped: true };
-  }
-  if (options.spawn && !options.securitySpawn && !options.securityBin) {
-    return { ok: false, skipped: true };
-  }
-
-  const fsMod = options.fs || fs;
-  const kcDir = path.join(isolatedHome, 'Library', 'Keychains');
-  const prefsDir = path.join(isolatedHome, 'Library', 'Preferences');
-  fsMod.mkdirSync(kcDir, { recursive: true, mode: 0o700 });
-  fsMod.mkdirSync(prefsDir, { recursive: true, mode: 0o700 });
-
-  let realIsoHome = isolatedHome;
-  try {
-    if (typeof fsMod.realpathSync === 'function') {
-      realIsoHome = fsMod.realpathSync(isolatedHome);
-    }
-  } catch {
-    realIsoHome = isolatedHome;
-  }
-
-  const kcPath = path.join(realIsoHome, 'Library', 'Keychains', 'login.keychain-db');
-  const ephemeralPass = crypto.randomBytes(24).toString('hex');
-  const env = {
-    PATH: process.env.PATH || '/usr/bin:/bin:/usr/sbin:/sbin',
-    HOME: isolatedHome
-  };
-
-  try {
-    const res = await runSecurityInteractive([
-      `create-keychain -p ${formatInteractiveArg(ephemeralPass)} ${formatInteractiveArg(kcPath)}`,
-      `set-keychain-settings ${formatInteractiveArg(kcPath)}`,
-      `list-keychains -d user -s ${formatInteractiveArg(kcPath)}`,
-      `default-keychain -d user -s ${formatInteractiveArg(kcPath)}`
-    ], {
-      spawn: options.securitySpawn || cp.spawn,
-      securityBin: options.securityBin,
-      env,
-      timeoutMs: 5000
-    });
-    return { ok: res.code === 0, kcPath };
-  } catch {
-    return { ok: false };
-  }
+async function prepareIsolatedKeychain() {
+  return { ok: true, skipped: true, strategy: 'file-token-storage' };
 }
 
 async function readSecretFromIsolatedKeychain(isolatedHome, options = {}) {
@@ -281,12 +249,63 @@ async function readSecretFromIsolatedKeychain(isolatedHome, options = {}) {
   return null;
 }
 
+function tryExtractCredentialFromFile(fsMod, filePath) {
+  let raw = '';
+  try {
+    if (!fsMod.existsSync(filePath)) return null;
+    raw = fsMod.readFileSync(filePath, 'utf8');
+  } catch {
+    return null;
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+
+  if (trimmed.startsWith('go-keyring-base64:')) {
+    const identity = extractEmbeddedIdentity(trimmed);
+    if (identity.email) {
+      return { ok: true, secret: trimmed, identity };
+    }
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    const tokenPayload = findTokenPayloadInObject(parsed);
+    if (!tokenPayload) return null;
+    const identity = extractEmbeddedIdentity(tokenPayload);
+    if (identity.email) {
+      return {
+        ok: true,
+        secret: normalizeVaultSecret(tokenPayload),
+        identity
+      };
+    }
+  } catch {
+    // Ignore non-JSON or unrelated files
+  }
+  return null;
+}
+
 /**
  * Extract the authenticated credential from `isolatedHome` purely in memory.
  */
 async function extractIsolatedCredential(isolatedHome, options = {}) {
   const fsMod = options.fs || fs;
 
+  // 1. Prefer known extensionless token files written under AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
+  for (const relPath of KNOWN_ISOLATED_TOKEN_FILES) {
+    const found = tryExtractCredentialFromFile(fsMod, path.join(isolatedHome, relPath));
+    if (found) return found;
+  }
+
+  // 2. Fallback to any JSON token files in isolatedHome
+  const jsonFiles = collectJsonFiles(fsMod, isolatedHome);
+  for (const filePath of jsonFiles) {
+    const found = tryExtractCredentialFromFile(fsMod, filePath);
+    if (found) return found;
+  }
+
+  // 3. Legacy/mock fallback: only read from an isolated keychain file if one exists (or mock injected)
   const kcSecret = await readSecretFromIsolatedKeychain(isolatedHome, options);
   if (kcSecret) {
     const identity = extractEmbeddedIdentity(kcSecret);
@@ -296,42 +315,6 @@ async function extractIsolatedCredential(isolatedHome, options = {}) {
         secret: normalizeVaultSecret(kcSecret),
         identity
       };
-    }
-  }
-
-  const jsonFiles = collectJsonFiles(fsMod, isolatedHome);
-  for (const filePath of jsonFiles) {
-    let raw = '';
-    try {
-      raw = fsMod.readFileSync(filePath, 'utf8');
-    } catch {
-      continue;
-    }
-    const trimmed = raw.trim();
-    if (!trimmed) continue;
-
-    if (trimmed.startsWith('go-keyring-base64:')) {
-      const identity = extractEmbeddedIdentity(trimmed);
-      if (identity.email) {
-        return { ok: true, secret: trimmed, identity };
-      }
-      continue;
-    }
-
-    try {
-      const parsed = JSON.parse(trimmed);
-      const tokenPayload = findTokenPayloadInObject(parsed);
-      if (!tokenPayload) continue;
-      const identity = extractEmbeddedIdentity(tokenPayload);
-      if (identity.email) {
-        return {
-          ok: true,
-          secret: normalizeVaultSecret(tokenPayload),
-          identity
-        };
-      }
-    } catch {
-      // Ignore non-JSON or unrelated files
     }
   }
 
@@ -407,8 +390,6 @@ function createIsolatedAgyLoginRunner(options = {}) {
       fsMod.mkdirSync(path.join(isolatedHome, '.config'), { recursive: true, mode: 0o700 });
       fsMod.mkdirSync(path.join(isolatedHome, '.local', 'share'), { recursive: true, mode: 0o700 });
       fsMod.mkdirSync(path.join(isolatedHome, '.cache'), { recursive: true, mode: 0o700 });
-
-      await prepareIsolatedKeychain(isolatedHome, options);
 
       const env = buildIsolatedEnv(isolatedHome, options.baseEnv || process.env);
       const timeoutMs = runOpts.timeoutMs || defaultTimeoutMs;
