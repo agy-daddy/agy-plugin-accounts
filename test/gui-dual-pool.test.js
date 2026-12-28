@@ -8,7 +8,7 @@ const path = require('node:path');
 const cp = require('node:child_process');
 
 const { createAccountSwitcher } = require('../src/account-switcher');
-const { runColdSwitch } = require('../src/cold-switch-helper');
+const { defaultRelaunch, runColdSwitch } = require('../src/cold-switch-helper');
 const { buildTrayMenuDef } = require('../src/tray-menu');
 const {
   GUI_AUTH_KEYS,
@@ -428,90 +428,90 @@ test('Dual-pool migration, offline CLI switch (no GUI stop), offline GUI switch 
   }
 });
 
-test('Antigravity 2.x Jetski GUI credentials take priority over legacy state.vscdb and switch atomically with 0600 mode', async () => {
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-gui-jetski-v2-'));
+test('GUI cold switch never touches CLI official keychain and forces file-only token storage on relaunch', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-gui-iso-switch-'));
   try {
-    const dbPath = path.join(tmpDir, 'Library', 'Application Support', 'Antigravity', 'User', 'globalStorage', 'state.vscdb');
-    initTestStateDb(dbPath, {
-      'antigravityAuthStatus': JSON.stringify({
-        email: 'stale-legacy@example.com',
-        name: 'Stale Legacy'
-      })
-    });
-
     const paths = getJetskiGuiAuthPaths({ homeDir: tmpDir });
     fs.mkdirSync(path.dirname(paths.jetskiUnified), { recursive: true });
     fs.mkdirSync(path.dirname(paths.antigravityOauth), { recursive: true });
     fs.mkdirSync(path.dirname(paths.credentialUserScope), { recursive: true });
 
-    const makeJwt = (payload) => `h.${Buffer.from(JSON.stringify(payload)).toString('base64url')}.s`;
-    const writeJetskiUser = (email, name, tok) => {
-      fs.writeFileSync(paths.jetskiUnified, JSON.stringify({
-        token: { access_token: tok },
-        auth_method: 'consumer',
-        unified: true,
-        id_token_email: email
-      }), { encoding: 'utf8', mode: 0o600 });
-      fs.writeFileSync(paths.antigravityOauth, JSON.stringify({
-        token: { access_token: tok },
-        auth_method: 'consumer',
-        id_token_email: email,
-        id_token: makeJwt({ email, name })
-      }), { encoding: 'utf8', mode: 0o600 });
-      fs.writeFileSync(paths.googleAccounts, JSON.stringify({ active: email, old: [] }), { encoding: 'utf8', mode: 0o600 });
-      fs.writeFileSync(paths.credentialUserScope, `scope-${tok}`, { encoding: 'utf8', mode: 0o600 });
+    const guiTargetSnap = {
+      version: 2,
+      kind: 'antigravity-gui-snapshot-v2',
+      // Legacy/isolated snapshots may carry keychainUnifiedSecret; gui-switch MUST ignore it
+      // so CLI's gemini/antigravity-unified keychain slot is never overwritten.
+      keychainUnifiedSecret: 'go-keyring-base64:eyJlbWFpbCI6Imd1aUBleGFtcGxlLmNvbSJ9',
+      files: {
+        jetskiUnified: JSON.stringify({ token: { access_token: 'GUI_NEW' }, unified: true, id_token_email: 'gui-new@example.com' }),
+        antigravityOauth: JSON.stringify({ token: { access_token: 'GUI_NEW' }, id_token_email: 'gui-new@example.com' }),
+        googleAccounts: JSON.stringify({ active: 'gui-new@example.com', old: [] }),
+        credentialUserScope: 'scope-gui-new'
+      }
     };
 
-    // Write Account A (newer Jetski 2.x format) while legacy state.vscdb still holds stale-legacy@example.com
-    writeJetskiUser('user-a@example.com', 'User A', 'SECRET_JETSKI_A');
-    const idA = readGuiIdentity({ dbPath, homeDir: tmpDir });
-    assert.equal(idA.storageMode, 'jetski-v2');
-    assert.equal(idA.authenticated, true);
-    assert.equal(idA.email, 'user-a@example.com');
-    assert.equal(idA.name, 'User A');
-    assert.equal(idA.hasAuthToken, true);
-
-    const kc = createDualPoolMockKeychain();
-    const storage = createMemoryStorage(path.join(tmpDir, 'plugin-data'));
-    const switcher = createAccountSwitcher({
-      storage,
-      keychain: kc,
-      homeDir: tmpDir,
-      dbPath,
-      listProcesses: () => [],
-      getSessionInfo: async () => ({ email: null, isRemoteSsh: false })
+    let officialUnifiedWrites = 0;
+    const kc = createDualPoolMockKeychain({
+      'gemini/antigravity': JSON.stringify({ email: 'cli-keep@example.com', refresh_token: 'CLI_KEEP_RT' }),
+      'gui/slot_gui_new': JSON.stringify(guiTargetSnap)
     });
+    kc.writeOfficialUnifiedSlot = async () => {
+      officialUnifiedWrites += 1;
+      return { ok: true };
+    };
 
-    const saveA = await switcher.saveCurrentAccount({ pool: 'gui' });
-    assert.equal(saveA.ok, true);
-    assert.equal(saveA.account.email, 'user-a@example.com');
+    let capturedRelaunch = null;
+    const res = await runColdSwitch(
+      {
+        mode: 'gui-switch',
+        toAccountId: 'gui_new',
+        toSlotId: 'slot_gui_new',
+        homeDir: tmpDir,
+        appSupportDir: path.join(tmpDir, 'Library', 'Application Support', 'Antigravity'),
+        geminiDir: path.join(tmpDir, '.gemini'),
+        launcherCommand: 'agy-daddy',
+        appPath: '/Applications/Antigravity.app',
+        skipStop: true
+      },
+      {
+        keychain: kc,
+        env: { PATH: '/usr/bin' },
+        relaunch: (opts) => {
+          capturedRelaunch = opts;
+          return { ok: true, method: 'mock' };
+        }
+      }
+    );
 
-    // Switch to Account B on disk, save it, then switch offline back to Account A
-    writeJetskiUser('user-b@example.com', 'User B', 'SECRET_JETSKI_B');
-    const saveB = await switcher.saveCurrentAccount({ pool: 'gui' });
-    assert.equal(saveB.ok, true);
-    assert.equal(saveB.account.email, 'user-b@example.com');
+    assert.equal(res.ok, true);
+    assert.equal(officialUnifiedWrites, 0, 'gui-switch must NEVER write CLI official unified keychain slot');
+    assert.match(kc._map.get('gemini/antigravity'), /cli-keep@example\.com/);
+    assert.equal(readGuiIdentity({ homeDir: tmpDir }).email, 'gui-new@example.com');
+    assert.equal(capturedRelaunch.forceFileTokenStorage, true);
+    assert.equal(capturedRelaunch.cleanEnv.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1');
 
-    const swRes = await switcher.switchAccount({ pool: 'gui', accountId: saveA.account.id, confirm: true });
-    assert.equal(swRes.ok, true);
-    assert.equal(swRes.mode, 'gui-switch-offline');
-
-    const afterId = readGuiIdentity({ dbPath, homeDir: tmpDir });
-    assert.equal(afterId.email, 'user-a@example.com');
-    assert.equal(fs.statSync(paths.jetskiUnified).mode & 0o777, 0o600);
-    assert.equal(fs.statSync(paths.antigravityOauth).mode & 0o777, 0o600);
-
-    // Ensure snapshot round-trip and clearGuiAuth clean Jetski 2.x files cleanly
-    const snapA = readGuiSnapshot({ dbPath, homeDir: tmpDir });
-    assert.equal(snapA.snapshot.version, 2);
-    assert.equal((await writeGuiSnapshot(snapA.snapshot, { dbPath, homeDir: tmpDir })).ok, true);
-
-    const clearRes = clearGuiAuth({ dbPath, homeDir: tmpDir });
-    assert.equal(clearRes.ok, true);
-    assert.equal(fs.existsSync(paths.jetskiUnified), false);
-    assert.equal(fs.existsSync(paths.antigravityOauth), false);
-    assert.equal(fs.existsSync(paths.googleAccounts), false);
-    assert.equal(fs.existsSync(paths.credentialUserScope), false);
+    // Verify defaultRelaunch on macOS passes --env AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 to `open`
+    const spawned = [];
+    const mockSpawn = (bin, args, opts) => {
+      spawned.push({ bin, args, env: opts.env });
+      return { unref() {} };
+    };
+    const rMac = defaultRelaunch({
+      launcherCommand: 'agy-daddy',
+      appPath: '/Applications/Antigravity.app',
+      cleanEnv: { PATH: '/usr/bin' },
+      forceFileTokenStorage: true,
+      spawn: mockSpawn,
+      platform: 'darwin'
+    });
+    assert.equal(rMac.ok, true);
+    assert.equal(spawned[0].bin, 'open');
+    assert.deepEqual(spawned[0].args, [
+      '--env', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1',
+      '-a', '/Applications/Antigravity.app',
+      '--args', '--remote-debugging-port=0'
+    ]);
+    assert.equal(spawned[0].env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }

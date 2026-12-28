@@ -582,6 +582,66 @@ test('focusOrLaunchAntigravity skips real spawns in test mode and handles focus/
   assert.equal(launchRes.ok, true);
   assert.equal(launchRes.action, 'launch');
   assert.deepEqual(calls[1], { cmd: 'agy-daddy', args: [] });
+
+  const openLaunchRes = focusOrLaunchAntigravity({
+    platform: 'darwin',
+    testMode: true,
+    spawn: mockSpawn,
+    settings: { antigravityAppPath: '/Applications/Antigravity.app', launcherCommand: '' },
+    switcher: { getActiveGuiProcesses: () => [] }
+  });
+  assert.equal(openLaunchRes.ok, true);
+  assert.equal(openLaunchRes.action, 'launch');
+  assert.deepEqual(calls[2], {
+    cmd: 'open',
+    args: ['--env', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1', '-a', '/Applications/Antigravity.app']
+  });
+});
+
+test('activate registers hostLaunchEnv hook to isolate GUI token storage and tolerates missing host:launch-args permission', async () => {
+  const manifest = JSON.parse(fs.readFileSync(path.join(PLUGIN_ROOT, 'agy-plugin.json'), 'utf8'));
+  assert.equal(manifest.permissions.includes('host:launch-args'), true);
+
+  const harness = createMockHostHarness({
+    onRpc: () => ({ userStatus: { email: 'alice@example.com' } })
+  });
+  try {
+    await harness.loadAndRunPlugin(PLUGIN_ROOT, {
+      trustLevel: 'T2',
+      grantedPermissions: manifest.permissions
+    });
+    const hookResults = await harness.bus.runHooks('hostLaunchEnv', { appPath: '/Applications/Antigravity.app' });
+    const merged = Object.assign({}, ...hookResults.map((h) => h.result || {}));
+    assert.equal(merged.AGY_CLI_FORCE_FILE_TOKEN_STORAGE, '1');
+    await harness.unloadPlugin('community.accounts');
+    harness.assertCleanDispose('community.accounts');
+  } finally {
+    await harness.cleanup();
+  }
+
+  // Also verify activate() tolerates HOOK_PERMISSION_DENIED if a host denies hostLaunchEnv
+  const osMod = require('node:os');
+  const { activate, deactivate } = require('../src/node');
+  const tmpPluginDir = fs.mkdtempSync(path.join(osMod.tmpdir(), 'agy-accounts-hook-deny-'));
+  try {
+    await activate({
+      storage: {
+        pluginDir: tmpPluginDir,
+        readJson: () => ({ exists: false, data: null }),
+        writeJson: () => ({ ok: true })
+      },
+      settings: { get: () => ({}) },
+      state: { get: () => 'zh-CN', set: () => {}, subscribe: () => () => {} },
+      services: { provide: async () => () => {} },
+      commands: { register: async () => () => {} },
+      hooks: {
+        register: () => { throw new Error('HOOK_PERMISSION_DENIED'); }
+      }
+    });
+    await deactivate();
+  } finally {
+    fs.rmSync(tmpPluginDir, { recursive: true, force: true });
+  }
 });
 
 test('GetUserStatus RPC failure returns redacted diagnostic in state without leaking JWT', async () => {

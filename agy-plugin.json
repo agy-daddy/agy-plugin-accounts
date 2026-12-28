@@ -52,7 +52,8 @@
     "bridge:route",
     "fs:plugin-data",
     "fs:user-files",
-    "process:spawn"
+    "process:spawn",
+    "host:launch-args"
   ],
   "fsPaths": [
     "~/Library/Application Support/Antigravity",

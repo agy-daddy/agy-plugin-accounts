@@ -2,7 +2,7 @@
 
 const cp = require('node:child_process');
 const { createAccountSwitcher } = require('./account-switcher');
-const { buildCleanLaunchEnv } = require('./cold-switch-helper');
+const { GUI_ISOLATION_ENV, buildCleanLaunchEnv } = require('./cold-switch-helper');
 const { buildTrayMenuDef } = require('./tray-menu');
 const { extractLocaleFromState, normalizeLocale, normalizeDisplayTier, t } = require('./i18n');
 
@@ -88,7 +88,7 @@ function focusOrLaunchAntigravity({
       return { ok: true, action: 'launch', command: launcherCommand };
     }
     if (platform === 'darwin') {
-      launch('open', ['-a', appPath]);
+      launch('open', ['--env', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1', '-a', appPath]);
       return { ok: true, action: 'launch', appPath };
     }
     return { ok: false, action: 'launch-unsupported' };
@@ -246,6 +246,13 @@ async function activate(host) {
     cancelAddAccount: withRefresh((p) => switcher.cancelAddAccount(p))
   };
 
+  let stopLaunchEnv = null;
+  if (host.hooks?.register) {
+    try {
+      stopLaunchEnv = host.hooks.register('hostLaunchEnv', () => ({ ...GUI_ISOLATION_ENV }));
+    } catch {}
+  }
+
   const stopLocale = host.state?.subscribe?.('state:host.locale@1', (val) => {
     const next = extractLocaleFromState(val);
     if (next && next !== currentLocale) { currentLocale = next; void publishState().catch(() => {}); }
@@ -284,7 +291,7 @@ async function activate(host) {
       if (postSwitchTimer) { clearTimeout(postSwitchTimer); postSwitchTimer = null; }
       if (trayHandle?.dispose) { void Promise.resolve(trayHandle.dispose()).catch(() => {}); trayHandle = null; }
     },
-    stopLocale, stopSettings, stopSvc, ...stopCmds, ...stopRoutes
+    stopLaunchEnv, stopLocale, stopSettings, stopSvc, ...stopCmds, ...stopRoutes
   );
 }
 
