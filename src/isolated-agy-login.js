@@ -4,7 +4,8 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
-const { extractEmbeddedIdentity, decodeSecurityPasswordOutput, runSecurityInteractive } = require('./keychain/macos');
+const crypto = require('node:crypto');
+const { extractEmbeddedIdentity, decodeSecurityPasswordOutput, formatInteractiveArg, runSecurityInteractive } = require('./keychain/macos');
 const { OFFICIAL_SERVICE, OFFICIAL_ACCOUNTS } = require('./keychain/constants');
 const { isExecutableFile, fail } = require('./shared');
 
@@ -98,12 +99,63 @@ function collectJsonFiles(fsMod, dirPath, depth = 0, out = []) {
 }
 
 /**
- * Safe no-op export: macOS `security list-keychains/default-keychain` ignores HOME
- * and mutates host `~/Library/Preferences/com.apple.security.plist`. Isolation now
- * relies exclusively on `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and `--use-mock-keychain`.
+ * Pre-create an unlocked throwaway `login.keychain-db` inside `isolatedHome`.
+ *
+ * On macOS, `~/Library/Preferences/com.apple.security.plist` stores the user's
+ * login keychain as a tilde-relative path (`~/Library/Keychains/login.keychain`).
+ * Processes spawned with `HOME=isolatedHome` expand `~` to `isolatedHome`. Even
+ * with `AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1` and `--use-mock-keychain`, Go binaries
+ * (`language_server` / `agy`) still write non-OAuth items such as
+ * `mesh-client-identity-antigravity-*` to the default keychain; if
+ * `$isolatedHome/Library/Keychains/login.keychain-db` does not exist, macOS pops
+ * up "找不到用于储存 ... 的钥匙串" (Keychain Not Found).
+ *
+ * CRITICAL: ONLY run `create-keychain` + `set-keychain-settings` on the isolated
+ * file. NEVER call `list-keychains`, `default-keychain`, or `delete-keychain`,
+ * because those go through cfprefsd and mutate the host user's
+ * `~/Library/Preferences/com.apple.security.plist`.
  */
-async function prepareIsolatedKeychain() {
-  return { ok: true, skipped: true, strategy: 'file-token-storage' };
+async function prepareIsolatedKeychain(isolatedHome, options = {}) {
+  const platform = options.platform || process.platform;
+  if (platform !== 'darwin' || options.skipIsolatedKeychain === true) {
+    return { ok: true, skipped: true, strategy: 'file-token-storage' };
+  }
+  if (options.spawn && !options.securitySpawn && !options.securityBin) {
+    return { ok: true, skipped: true, strategy: 'file-token-storage' };
+  }
+
+  const fsMod = options.fs || fs;
+  const kcDir = path.join(isolatedHome, 'Library', 'Keychains');
+  fsMod.mkdirSync(kcDir, { recursive: true, mode: 0o700 });
+
+  let realIsoHome = isolatedHome;
+  try {
+    if (typeof fsMod.realpathSync === 'function') realIsoHome = fsMod.realpathSync(isolatedHome);
+  } catch {
+    realIsoHome = isolatedHome;
+  }
+
+  const kcPath = path.join(realIsoHome, 'Library', 'Keychains', 'login.keychain-db');
+  const ephemeralPass = crypto.randomBytes(24).toString('hex');
+  const env = {
+    PATH: process.env.PATH || '/usr/bin:/bin:/usr/sbin:/sbin',
+    HOME: isolatedHome
+  };
+
+  try {
+    const res = await runSecurityInteractive([
+      `create-keychain -p ${formatInteractiveArg(ephemeralPass)} ${formatInteractiveArg(kcPath)}`,
+      `set-keychain-settings ${formatInteractiveArg(kcPath)}`
+    ], {
+      spawn: options.securitySpawn || cp.spawn,
+      securityBin: options.securityBin,
+      env,
+      timeoutMs: 5000
+    });
+    return { ok: res.code === 0, strategy: 'isolated-login-keychain', kcPath };
+  } catch {
+    return { ok: false, strategy: 'isolated-login-keychain', kcPath };
+  }
 }
 
 async function readSecretFromIsolatedKeychain(isolatedHome, options = {}) {
@@ -217,6 +269,14 @@ function createIsolatedAgyLoginRunner(options = {}) {
       for (const sub of ['.config', path.join('.local', 'share'), '.cache']) {
         fsMod.mkdirSync(path.join(isolatedHome, sub), { recursive: true, mode: 0o700 });
       }
+      await prepareIsolatedKeychain(isolatedHome, {
+        fs: fsMod,
+        platform: options.platform,
+        skipIsolatedKeychain: options.skipIsolatedKeychain,
+        spawn: options.spawn,
+        securitySpawn: options.securitySpawn,
+        securityBin: options.securityBin
+      });
       const env = buildIsolatedEnv(isolatedHome, options.baseEnv || process.env);
       const timeoutMs = runOpts.timeoutMs || defaultTimeoutMs;
 
