@@ -59,9 +59,7 @@ function createIsolatedGuiLoginRunner(options = {}) {
   function terminateChild(child) {
     if (!child || child.killed) return null;
     signalChild(child, 'SIGTERM');
-    const t = setTimeout(() => signalChild(child, 'SIGKILL'), killGraceMs);
-    t.unref?.();
-    return t;
+    return setTimeout(() => signalChild(child, 'SIGKILL'), killGraceMs);
   }
 
   function cancel() {
@@ -235,7 +233,6 @@ function createIsolatedGuiLoginRunner(options = {}) {
           childExitPromise,
           new Promise((resolve) => {
             cleanupWaitTimer = setTimeout(resolve, killGraceMs + 500);
-            cleanupWaitTimer.unref?.();
           })
         ]);
         if (cleanupWaitTimer) clearTimeout(cleanupWaitTimer);
