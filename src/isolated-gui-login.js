@@ -135,7 +135,7 @@ function createIsolatedGuiLoginRunner(options = {}) {
     let pollTimer = null;
     let timeoutTimer = null;
     let resolveChildExit = () => {};
-    const childExitPromise = new Promise((resolve) => { resolveChildExit = resolve; });
+    const childExitPromise = new Promise((resolve) => { resolveChildExit = () => resolve(undefined); });
     const markChildExited = () => {
       runState.exited = true;
       if (runState.killTimer) { clearTimeout(runState.killTimer); runState.killTimer = null; }
