@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const cp = require('node:child_process');
-const { buildIsolatedEnv, extractIsolatedCredential } = require('./isolated-agy-login');
+const { buildIsolatedEnv, prepareIsolatedKeychain, extractIsolatedCredential } = require('./isolated-agy-login');
 const { readGuiSnapshot, getDefaultStateDbPath, getJetskiGuiAuthPaths } = require('./gui-state-store');
 const { isExecutableFile, fail } = require('./shared');
 
@@ -59,9 +59,7 @@ function createIsolatedGuiLoginRunner(options = {}) {
   function terminateChild(child) {
     if (!child || child.killed) return null;
     signalChild(child, 'SIGTERM');
-    const t = setTimeout(() => signalChild(child, 'SIGKILL'), killGraceMs);
-    t.unref?.();
-    return t;
+    return setTimeout(() => signalChild(child, 'SIGKILL'), killGraceMs);
   }
 
   function cancel() {
@@ -134,6 +132,13 @@ function createIsolatedGuiLoginRunner(options = {}) {
     activeRun = runState;
     let pollTimer = null;
     let timeoutTimer = null;
+    let resolveChildExit = () => {};
+    const childExitPromise = new Promise((resolve) => { resolveChildExit = () => resolve(undefined); });
+    const markChildExited = () => {
+      runState.exited = true;
+      if (runState.killTimer) { clearTimeout(runState.killTimer); runState.killTimer = null; }
+      resolveChildExit();
+    };
 
     try {
       const userDataDir = path.join(isolatedHome, 'userdata');
@@ -141,6 +146,14 @@ function createIsolatedGuiLoginRunner(options = {}) {
       for (const dir of [userDataDir, '.gemini', '.config', '.local/share', '.cache', 'Library/Application Support/Antigravity']) {
         fsMod.mkdirSync(dir === userDataDir ? dir : path.join(isolatedHome, ...dir.split('/')), { recursive: true, mode: 0o700 });
       }
+      await prepareIsolatedKeychain(isolatedHome, {
+        fs: fsMod,
+        platform: options.platform,
+        skipIsolatedKeychain: options.skipIsolatedKeychain,
+        spawn: options.spawn,
+        securitySpawn: options.securitySpawn,
+        securityBin: options.securityBin
+      });
       const env = buildIsolatedEnv(isolatedHome, options.baseEnv || process.env);
       const timeoutMs = runOpts.timeoutMs || defaultTimeoutMs;
 
@@ -154,14 +167,13 @@ function createIsolatedGuiLoginRunner(options = {}) {
           settled = true;
           if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
           if (timeoutTimer) { clearTimeout(timeoutTimer); timeoutTimer = null; }
-          if (runState.killTimer) { clearTimeout(runState.killTimer); runState.killTimer = null; }
           resolve(result);
         };
         let child;
         try {
           child = spawnFn(binRes.path, [`--user-data-dir=${userDataDir}`, '--no-first-run', '--use-mock-keychain'], { env, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
         } catch (err) {
-          runState.exited = true;
+          markChildExited();
           return finish(fail('GUI_APP_NOT_FOUND', err?.message || 'Failed to launch isolated Antigravity window.'));
         }
         runState.child = child;
@@ -198,9 +210,9 @@ function createIsolatedGuiLoginRunner(options = {}) {
           finish(fail('ADD_ACCOUNT_TIMEOUT', 'Isolated GUI login timed out.'));
         }, timeoutMs);
 
-        child.on('error', (err) => { runState.exited = true; finish(fail(err?.code === 'ENOENT' ? 'GUI_APP_NOT_FOUND' : 'UNKNOWN', err?.message || 'Failed to launch isolated Antigravity window.')); });
+        child.on('error', (err) => { markChildExited(); finish(fail(err?.code === 'ENOENT' ? 'GUI_APP_NOT_FOUND' : 'UNKNOWN', err?.message || 'Failed to launch isolated Antigravity window.')); });
         child.on('close', async () => {
-          runState.exited = true;
+          markChildExited();
           if (settled) return;
           if (runState.cancelled) return finish(fail('ADD_ACCOUNT_CANCELLED', 'Add-account authentication was cancelled.'));
           if (runState.timedOut) return finish(fail('ADD_ACCOUNT_TIMEOUT', 'Isolated GUI login timed out.'));
@@ -214,7 +226,17 @@ function createIsolatedGuiLoginRunner(options = {}) {
     } finally {
       if (pollTimer) clearInterval(pollTimer);
       if (timeoutTimer) clearTimeout(timeoutTimer);
-      if (runState.child && !runState.exited && !runState.killTimer) runState.killTimer = terminateChild(runState.child);
+      if (runState.child && !runState.exited) {
+        if (!runState.killTimer) runState.killTimer = terminateChild(runState.child);
+        let cleanupWaitTimer = null;
+        await Promise.race([
+          childExitPromise,
+          new Promise((resolve) => {
+            cleanupWaitTimer = setTimeout(resolve, killGraceMs + 500);
+          })
+        ]);
+        if (cleanupWaitTimer) clearTimeout(cleanupWaitTimer);
+      }
       if (runState.killTimer) { clearTimeout(runState.killTimer); runState.killTimer = null; }
       if (activeRun === runState) activeRun = null;
       try { fsMod.rmSync(isolatedHome, { recursive: true, force: true }); } catch {}

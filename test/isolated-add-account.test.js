@@ -921,12 +921,44 @@ test('getState and saveCurrentAccount sync real tier from GetUserStatus when ema
   }
 });
 
-test('isolated CLI and GUI login use file token storage without ever mutating macOS user keychain preferences', async () => {
+test('isolated CLI and GUI login pre-create isolated login.keychain-db without ever mutating macOS user keychain preferences', async () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-iso-file-storage-'));
   try {
-    // prepareIsolatedKeychain must be a safe no-op that never runs security list-keychains/default-keychain
-    const prepRes = await prepareIsolatedKeychain(tmpRoot, { platform: 'darwin' });
-    assert.deepEqual(prepRes, { ok: true, skipped: true, strategy: 'file-token-storage' });
+    // prepareIsolatedKeychain creates only the throwaway login.keychain-db under isolatedHome
+    // and MUST NEVER call list-keychains, default-keychain, or delete-keychain (which mutate host plist).
+    const prepCalls = [];
+    const prepRes = await prepareIsolatedKeychain(tmpRoot, {
+      platform: 'darwin',
+      securityBin: '/mock/bin/security',
+      securitySpawn(bin, args, opts) {
+        const child = new EventEmitter();
+        const { PassThrough } = require('node:stream');
+        child.stdin = new PassThrough();
+        child.stdout = new PassThrough();
+        child.stderr = new PassThrough();
+        child.kill = () => {};
+        let input = '';
+        child.stdin.on('data', (c) => { input += String(c); });
+        child.stdin.on('end', () => {
+          prepCalls.push({ bin, args, envHome: opts?.env?.HOME, input });
+          child.stdout.end();
+          child.stderr.end();
+          child.emit('close', 0);
+        });
+        return child;
+      }
+    });
+    assert.equal(prepRes.ok, true);
+    assert.equal(prepRes.strategy, 'isolated-login-keychain');
+    assert.ok(prepRes.kcPath.endsWith(path.join('Library', 'Keychains', 'login.keychain-db')));
+    assert.equal(prepCalls.length, 1);
+    assert.match(prepCalls[0].input, /create-keychain -p "[^"]+" ".*login\.keychain-db"/);
+    assert.match(prepCalls[0].input, /set-keychain-settings ".*login\.keychain-db"/);
+    assert.equal(/list-keychains|default-keychain|delete-keychain/.test(prepCalls[0].input), false);
+
+    // Non-darwin platforms skip keychain creation cleanly
+    const linuxPrep = await prepareIsolatedKeychain(tmpRoot, { platform: 'linux' });
+    assert.deepEqual(linuxPrep, { ok: true, skipped: true, strategy: 'file-token-storage' });
 
     const securityCalls = [];
     const createdHomes = [];
@@ -985,10 +1017,13 @@ test('isolated CLI and GUI login use file token storage without ever mutating ma
     assert.equal(res.ok, true);
     assert.equal(res.identity.email, 'unified-user@example.com');
     assert.equal(res.secret, expectedEncoded);
-    assert.equal(securityCalls.length, 0, 'File token storage must not invoke /usr/bin/security at all');
+    assert.equal(securityCalls.length, 1, 'CLI isolated login should only pre-create the throwaway login.keychain-db');
+    assert.match(securityCalls[0].input, /create-keychain/);
+    assert.match(securityCalls[0].input, /set-keychain-settings/);
+    assert.equal(/list-keychains|default-keychain|delete-keychain/.test(securityCalls[0].input), false);
     assert.equal(fs.existsSync(createdHomes[0]), false, 'isolatedHome must be cleaned up');
 
-    // GUI isolated runner also passes --use-mock-keychain + AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1 and never mutates keychains
+    // GUI isolated runner also pre-creates throwaway login.keychain-db + passes --use-mock-keychain + AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
     const guiSecurityCalls = [];
     const guiRunner = createIsolatedGuiLoginRunner({
       appPath: '/Applications/Antigravity.app',
@@ -1044,9 +1079,55 @@ test('isolated CLI and GUI login use file token storage without ever mutating ma
     assert.equal(guiRes.identity.email, 'unified-user@example.com');
     assert.equal(guiRes.snapshot.keychainUnifiedSecret, expectedEncoded);
     assert.equal(guiRes.snapshot.files.credentialUserScope, 'scope_file_mode_123');
+    assert.ok(guiSecurityCalls.some((c) => /create-keychain/.test(c.input) && /set-keychain-settings/.test(c.input)));
     for (const call of guiSecurityCalls) {
-      assert.equal(/create-keychain|list-keychains|default-keychain/.test(call.input), false);
+      assert.equal(/list-keychains|default-keychain|delete-keychain/.test(call.input), false);
     }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test('createIsolatedGuiLoginRunner escalates to SIGKILL on timeout when child ignores SIGTERM before cleaning isolatedHome', async () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-iso-gui-sigkill-'));
+  try {
+    const signals = [];
+    let homeAtSigkill = false;
+    let isolatedHome = null;
+
+    const runner = createIsolatedGuiLoginRunner({
+      appPath: '/Applications/Antigravity.app',
+      skipBinaryCheck: true,
+      tmpDir: tmpRoot,
+      timeoutMs: 25,
+      pollIntervalMs: 10,
+      killGraceMs: 30,
+      platform: 'linux',
+      spawn(_bin, _args, opts) {
+        isolatedHome = opts.env.HOME;
+        const child = new EventEmitter();
+        child.stdout = new EventEmitter();
+        child.stderr = new EventEmitter();
+        child.killed = false;
+        child.kill = (sig) => {
+          signals.push(sig);
+          if (sig === 'SIGKILL') {
+            homeAtSigkill = fs.existsSync(isolatedHome);
+            child.killed = true;
+            setImmediate(() => child.emit('close', null));
+          }
+          // Intentionally ignore SIGTERM to simulate a blocked GUI process
+        };
+        return child;
+      }
+    });
+
+    const res = await runner.run();
+    assert.equal(res.ok, false);
+    assert.equal(res.code, 'ADD_ACCOUNT_TIMEOUT');
+    assert.deepEqual(signals, ['SIGTERM', 'SIGKILL']);
+    assert.equal(homeAtSigkill, true, 'isolatedHome must remain intact until child actually exits');
+    assert.equal(fs.existsSync(isolatedHome), false, 'isolatedHome must be removed after child exits');
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }

@@ -64,7 +64,8 @@ function readJetskiGuiIdentity(options = {}) {
   const accounts = readJsonFileSafe(fsMod, p.googleAccounts);
   const jwt = decodeJwtPayload(oauth?.id_token);
   const email = [unified?.id_token_email, oauth?.id_token_email, jwt?.email, accounts?.active].map(normalizeEmail).find(Boolean) || null;
-  const name = typeof jwt?.name === 'string' && jwt.name.trim() ? jwt.name.trim() : null;
+  const jwtMatchesEmail = !jwt?.email || normalizeEmail(jwt.email) === email;
+  const name = jwtMatchesEmail && typeof jwt?.name === 'string' && jwt.name.trim() ? jwt.name.trim() : null;
   const hasAuthToken = Boolean(unified?.token || oauth?.token);
   return { ok: true, dbExists: true, storageMode: 'jetski-v2', authenticated: Boolean(email && hasAuthToken), email, name, tier: null, hasAuthToken };
 }

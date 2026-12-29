@@ -11,6 +11,7 @@ const { listProcessesSync, fail } = require('./shared');
 const STRIP_ENV_PREFIXES = ['NODE_', 'ELECTRON_', 'DYLD_', 'LD_'];
 const STRIP_ENV_EXACT = new Set(['BASH_ENV', 'ENV', 'ZDOTDIR', 'IFS', 'PYTHONPATH', 'PYTHONSTARTUP']);
 const ONBOARDING_ALLOWED_KEYS = new Set(['onboardingCompleted', 'hasCompletedOnboarding', 'welcomeDismissed', 'tourVersion']);
+const GUI_ISOLATION_ENV = Object.freeze({ AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1' });
 
 function buildCleanLaunchEnv(baseEnv = process.env) {
   /** @type {Record<string, string>} */
@@ -125,15 +126,37 @@ function backupAndCleanAccountFiles(options = {}) {
   return { cleaned, preserved };
 }
 
-function defaultRelaunch({ launcherCommand, appPath, cleanEnv }) {
-  const hasLauncher = Boolean(launcherCommand && launcherCommand.trim());
-  const bin = hasLauncher ? launcherCommand.trim() : 'open';
-  const args = hasLauncher ? [] : ['-a', appPath || '/Applications/Antigravity.app'];
-  const child = cp.spawn(bin, args, { detached: true, stdio: 'ignore', env: cleanEnv });
-  child.unref();
+function defaultRelaunch({
+  launcherCommand,
+  appPath,
+  cleanEnv,
+  forceFileTokenStorage = false,
+  spawn = cp.spawn,
+  platform = process.platform
+}) {
+  const cmd = typeof launcherCommand === 'string' ? launcherCommand.trim() : '';
+  const targetApp = appPath || '/Applications/Antigravity.app';
+  const launchEnv = forceFileTokenStorage ? { ...cleanEnv, ...GUI_ISOLATION_ENV } : cleanEnv;
+  // On macOS, bare `agy-daddy` prints status without launching the GUI, and `open -a`
+  // ignores inherited env unless `--env` is passed explicitly.
+  if (platform === 'darwin' && (!cmd || (forceFileTokenStorage && cmd === 'agy-daddy'))) {
+    const openArgs = [];
+    if (forceFileTokenStorage) openArgs.push('--env', 'AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1');
+    openArgs.push('-a', targetApp);
+    if (cmd === 'agy-daddy') openArgs.push('--args', '--remote-debugging-port=0');
+    const child = spawn('open', openArgs, { detached: true, stdio: 'ignore', env: launchEnv });
+    child?.unref?.();
+    return { ok: true, method: 'open', appPath: targetApp, args: openArgs };
+  }
+  const hasLauncher = Boolean(cmd);
+  const parts = hasLauncher ? cmd.split(/\s+/) : [];
+  const bin = hasLauncher ? parts[0] : 'open';
+  const args = hasLauncher ? parts.slice(1) : ['-a', targetApp];
+  const child = spawn(bin, args, { detached: true, stdio: 'ignore', env: launchEnv });
+  child?.unref?.();
   return hasLauncher
-    ? { ok: true, method: 'launcher', command: bin }
-    : { ok: true, method: 'open', appPath: args[1] };
+    ? { ok: true, method: 'launcher', command: cmd }
+    : { ok: true, method: 'open', appPath: targetApp };
 }
 
 async function runColdSwitch(job, deps = {}) {
@@ -177,13 +200,11 @@ async function runColdSwitch(job, deps = {}) {
     const readRes = await keychain.readGuiVaultSlot({ slotId: job.toSlotId });
     let snapshot = null;
     if (readRes.ok) { try { snapshot = JSON.parse(readRes.secret); } catch {} }
-    let writeRes = readRes.ok && snapshot
+    // Keep GUI and CLI credential pools strictly decoupled: never write to CLI's
+    // `gemini / antigravity-unified` keychain slot during a GUI switch.
+    const writeRes = readRes.ok && snapshot
       ? writeGuiSnapshot(snapshot, guiOpts())
       : fail(readRes.ok ? 'INVALID_GUI_SNAPSHOT' : (readRes.code || 'KEYCHAIN_ITEM_NOT_FOUND'), readRes.ok ? 'Invalid GUI snapshot JSON in keychain' : (readRes.error || 'Failed to read GUI snapshot'));
-    if (writeRes.ok && typeof snapshot?.keychainUnifiedSecret === 'string' && snapshot.keychainUnifiedSecret.trim() && typeof keychain.writeOfficialUnifiedSlot === 'function') {
-      const kcWriteRes = await keychain.writeOfficialUnifiedSlot({ secret: snapshot.keychainUnifiedSecret });
-      if (!kcWriteRes.ok) writeRes = kcWriteRes;
-    }
     steps.push({ step: 'swap-gui-db', ok: writeRes.ok });
     if (!writeRes.ok) {
       if (job.fromSlotId) {
@@ -216,8 +237,11 @@ async function runColdSwitch(job, deps = {}) {
     relaunchRes = { ok: true, method: 'skipped' };
     steps.push({ step: 'relaunch', ok: true, skipped: true, method: 'skipped' });
   } else {
+    const isGuiMode = job.mode === 'gui-switch' || job.mode === 'gui-add-new';
+    const cleanEnv = buildCleanLaunchEnv(deps.env || process.env);
+    if (isGuiMode) Object.assign(cleanEnv, GUI_ISOLATION_ENV);
     try {
-      relaunchRes = await relaunch({ launcherCommand: job.launcherCommand, appPath: job.appPath, cleanEnv: buildCleanLaunchEnv(deps.env || process.env) });
+      relaunchRes = await relaunch({ launcherCommand: job.launcherCommand, appPath: job.appPath, cleanEnv, forceFileTokenStorage: isGuiMode });
       steps.push({ step: 'relaunch', ok: Boolean(relaunchRes?.ok), method: relaunchRes?.method || 'unknown' });
     } catch (err) {
       relaunchRes = { ok: false, error: err?.message || String(err) };
@@ -244,4 +268,4 @@ if (require.main === module) {
   runColdSwitch(job).then((res) => process.exit(res.ok ? 0 : 1)).catch(() => process.exit(1));
 }
 
-module.exports = { buildCleanLaunchEnv, isAntigravityRuntimeProcess, stopAndWaitForZeroProcesses, backupAndCleanAccountFiles, runColdSwitch };
+module.exports = { GUI_ISOLATION_ENV, buildCleanLaunchEnv, isAntigravityRuntimeProcess, stopAndWaitForZeroProcesses, backupAndCleanAccountFiles, defaultRelaunch, runColdSwitch };
